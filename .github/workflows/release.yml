@@ -1,0 +1,61 @@
+name: Release
+
+on:
+  push:
+    tags: ["*"]
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Check the tag matches manifest.json and versions.json
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const tag = process.env.TAG;
+            const manifest = require("./manifest.json").version;
+            const versions = require("./versions.json");
+            if (manifest !== tag) throw new Error(`manifest.json says ${manifest}, tag is ${tag}`);
+            if (!(tag in versions)) throw new Error(`versions.json has no entry for ${tag}`);
+          '
+
+      - run: npm ci
+
+      - run: npm run build
+
+      - uses: actions/attest@v4
+        with:
+          subject-path: |
+            main.js
+            styles.css
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" main.js manifest.json styles.css --clobber
+            exit 0
+          fi
+          NOTES=".github/release-notes/$TAG.md"
+          if [ ! -s "$NOTES" ]; then
+            NOTES="$RUNNER_TEMP/notes.md"
+            echo "Third Mind Reader $TAG." > "$NOTES"
+          fi
+          PRE=""
+          case "$TAG" in *-*) PRE="--prerelease" ;; esac
+          gh release create "$TAG" main.js manifest.json styles.css \
+            --verify-tag --title "$TAG" --notes-file "$NOTES" $PRE

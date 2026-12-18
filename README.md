@@ -27,7 +27,9 @@ Everything follows my design system; I'm a designer by trade, and spent a lot of
 
 A two-page spread or a single page, depending on the window size you prefer. It's got all the standard bells & whistles: chapter navigation, table-of-contents panel, in-book search across the whole book, a live progress bar, and per-book position memory so you come back where you left. Body text follows Obsidian's own text size, but you can override this in the settings. Any images you click on open in Obsidian's native image viewer, where you can zoom in on the small print.
 
-The source EPUB is never modified.
+Chapters open with a drawn initial, from fifteen ornamental families. By default each open draws a new one; you can keep one per book, settle on a single style, or switch back to a plain drop cap in the settings. The real letter stays in the text, so highlights and search never notice.
+
+FB2 books (`.fb2` and `.fbz`) open just like EPUBs. The source file is never modified.
 
 ## Gloss — The Annotation Layer
 
@@ -71,7 +73,7 @@ Anything AI-bearing gets its own tab, where the conversation unfolds in place �
 
 ![An AI conversation open beside the passage it came from](assets/05-ai-conversation.png)
 
-**Local first.** Point it at Ollama or LM Studio and nothing ever leaves your machine. Cloud providers (Anthropic, OpenAI, OpenRouter) work too if you'd rather, with your own key. Either way, the whole exchange goes to the companion note rather than being trapped in a chat window somewhere.
+**Local first.** Point it at Ollama or LM Studio and nothing ever leaves your machine. Cloud providers (Anthropic, OpenAI, Gemini, OpenRouter) work too if you'd rather, with your own key. Either way, the whole exchange goes to the companion note rather than being trapped in a chat window somewhere.
 
 ## Bookmarks
 
@@ -83,11 +85,13 @@ Mark any page. A bookmark is an annotation with no text range: so same annotatio
 
 The same Gloss toolbar works inside Obsidian's own PDF viewer. Annotations anchor as standard Obsidian PDF deep links, so they behave properly with graph, search, and other PDF plugins. PDFs show up in the Library alongside your books.
 
+Already highlighted a PDF in Preview or Acrobat? Run **Import highlights saved in this PDF**, or use the button in the PDF toolbar, and each highlight comes in as an annotation, its note included.
+
 ![The Gloss toolbar over a selection in a PDF](assets/09-pdf-gloss.png)
 
 ## The Library
 
-A shelf of every book and PDF in your Library folder, with reading progress and annotation counts, current reads sorted to the top, and subfolders as collections. The first time you enable the plugin it asks where your library is: point it at a folder you already keep books in, or let it make one for you.
+A shelf of every book and PDF in your Library folder, with covers, reading progress and annotation counts, current reads sorted to the top, and subfolders as collections. The first time you enable the plugin it asks where your library is: point it at a folder you already keep books in, or let it make one for you.
 
 ![The Library shelf showing books with reading progress](assets/06-library-view.png)
 
@@ -133,6 +137,7 @@ On mobile, tap the left or right edge to turn the page and the middle to reveal 
 - **Network use is optional.** AI features send the text you select plus your prompt to the provider you configure. **No network request is made unless you actively use an AI feature.** No telemetry, no ads.
 - **API keys.** Cloud providers need your own key, entered in settings and held in Obsidian's encrypted secret storage. Local models need none of course.
 - **Your data.** Annotations are written to companion notes in your vault. The source EPUB is never touched.
+- **Signed releases.** Since 1.1.0, each release is built by GitHub Actions from this repository and signed. Check a download with `gh attestation verify main.js -R Hipst3rMusic/obsidian-third-mind-reader`.
 - **Pop-out windows.** The reader works in Obsidian's main window; a book moved into a pop-out window says so and offers to move itself back. Full pop-out support is on the list.
 
 ## How this was built
@@ -155,7 +160,9 @@ Building this has given me a new appreciation for how professionals write softwa
 
 - Licensed under **AGPL-3.0-or-later** — see [LICENSE](LICENSE).
 - Built on [jszip](https://stuk.github.io/jszip/) (MIT), [@chenglou/pretext](https://github.com/chenglou/pretext) (MIT), and [DOMPurify](https://github.com/cure53/DOMPurify) (MPL-2.0 / Apache-2.0).
-- Bundled fonts: Rosarivo, Labrada, Kode Mono (SIL Open Font License).
+- Chapter initials are drawn by [Initialis](https://github.com/azlen/initialis) by Azlen Elza (MIT), vendored in `initials/vendor` with its licence.
+- Bundled fonts: Rosarivo, Labrada, Kode Mono, and Cyrillic subsets of Alegreya and Kurale (SIL Open Font License; see [OFL.txt](OFL.txt)).
+- Several of the speed and memory fixes, and per-chapter language, follow work in Stephen Jayakar's fork [sj-obsidian-epub](https://github.com/stephenjayakar/sj-obsidian-epub). Thank you, Stephen.
 - If you build your own reader on this code, a one-line credit to **Third Mind Reader** is appreciated. "Third Mind Reader" / "TMR" is a held name — please rename your fork, thanks.
 
 ## Contributing
