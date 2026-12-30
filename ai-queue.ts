@@ -14,7 +14,7 @@ import { App, TFile } from "obsidian";
 import { chat, tokenBudget, type AiProvider, type ChatMessage } from "./ai-client";
 import {
 	AI_PENDING_KEY,
-	GLOSS_AI_MODES,
+	isAiMode,
 	parseSavedHighlights,
 	rewriteCalloutBody,
 	setAiPendingCount,
@@ -62,7 +62,7 @@ export async function processPendingInFile(
 	const content = await app.vault.read(file);
 	const saved = parseSavedHighlights(content);
 	const pending = saved.filter(
-		(h) => h.aiState === "pending" && GLOSS_AI_MODES.has(h.mode) && conversationTurns(h).length > 0,
+		(h) => h.aiState === "pending" && isAiMode(h.mode) && conversationTurns(h).length > 0,
 	);
 	if (!pending.length) {
 		// Nothing to do, but the hint said otherwise — correct it so the next

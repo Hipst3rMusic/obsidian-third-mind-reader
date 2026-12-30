@@ -5,13 +5,15 @@
  *  - openai              → POST /v1/chat/completions on api.openai.com
  *  - openai-compatible   → POST /v1/chat/completions on a user-supplied endpoint
  *                          (Ollama, LM Studio, llama.cpp server, vLLM, etc.)
+ *  - gemini              → POST /v1beta/openai/chat/completions on Google's
+ *                          OpenAI-compatible surface (no `/v1` segment)
  *
  *  Local-first: probe results in main.ts settings rank reachable local
  *  endpoints above cloud providers when picking the global default. */
 
 import { requestUrl } from "obsidian";
 
-export type ProviderKind = "anthropic" | "openai" | "openai-compatible";
+export type ProviderKind = "anthropic" | "openai" | "openai-compatible" | "gemini";
 
 /** Which local runtime an openai-compatible provider points at. Carried as
  *  metadata so presets can prefill the right port and future lifecycle features
@@ -20,6 +22,10 @@ export type ProviderKind = "anthropic" | "openai" | "openai-compatible";
 export type LocalRuntime = "lm-studio" | "ollama" | "generic";
 
 export type ChatRole = "user" | "assistant" | "system";
+
+export type ReasoningEffort = "low" | "medium" | "high";
+
+export const REASONING_EFFORTS: readonly ReasoningEffort[] = ["low", "medium", "high"];
 
 export interface ChatMessage {
 	role: ChatRole;
@@ -49,7 +55,8 @@ export interface ChatRequest {
 	/** Fired once the streamed response's headers arrive. For LM Studio this is
 	 *  the moment just-in-time model loading completes (the server holds the
 	 *  response open while loading), so the UI can switch a "Loading model…"
-	 *  indicator over to "Thinking…". Never fired on the buffered path. */
+	 *  indicator over to "Thinking…". Also fired when a server that refuses
+	 *  streaming is answered on the buffered path instead. */
 	onResponseStart?: () => void;
 	/** Abort an in-flight streamed request (e.g. the conversation was closed or
 	 *  the reader navigated away). */
@@ -57,12 +64,7 @@ export interface ChatRequest {
 }
 
 export interface ChatResponse {
-	/** Concatenated text content from the response. For tool-bearing turns
-	 *  this excludes tool_use blocks — the caller inspects `raw` for those. */
 	content: string;
-	/** Original provider response for callers that need tool_use blocks,
-	 *  citation metadata, finish reasons, token counts, etc. */
-	raw: unknown;
 }
 
 /** Minimal response shapes for the fields we actually read. */
@@ -106,6 +108,30 @@ export interface AiProvider {
 	 *  - openai:            "gpt-4o-mini"
 	 *  - openai-compatible: depends on the local server's model list */
 	defaultModel?: string;
+	/** Unset sends nothing, leaving the model's own default in force. */
+	reasoningEffort?: ReasoningEffort;
+}
+
+interface ProviderSettings {
+	aiProviders: AiProvider[];
+	aiDefaults: { primaryProviderId: string | null };
+}
+
+let sessionProviderId: string | null = null;
+
+/** Lasts until the plugin unloads and is never saved; null returns to the default. */
+export function setSessionProvider(id: string | null): void {
+	sessionProviderId = id;
+}
+
+export function defaultProvider(settings: ProviderSettings): AiProvider | null {
+	const { aiProviders, aiDefaults } = settings;
+	return aiProviders.find((p) => p.id === aiDefaults.primaryProviderId) ?? aiProviders[0] ?? null;
+}
+
+/** The provider an exchange goes to: the session choice from the chat's model menu, else the default. */
+export function activeProvider(settings: ProviderSettings): AiProvider | null {
+	return settings.aiProviders.find((p) => p.id === sessionProviderId) ?? defaultProvider(settings);
 }
 
 export interface ProbeResult {
@@ -141,14 +167,17 @@ export async function probeProvider(provider: AiProvider): Promise<ProbeResult> 
 			return { available: true, models: data.map((m) => m.id ?? "") };
 		}
 
-		const endpoint = endpointFor(provider);
-		if (!endpoint) {
+		const base = apiBase(provider);
+		if (!base) {
 			return { available: false, models: [], error: "missing endpoint" };
+		}
+		if (provider.kind === "gemini" && !provider.apiKey) {
+			return { available: false, models: [], error: "missing api key" };
 		}
 		const headers: Record<string, string> = {};
 		if (provider.apiKey) headers["Authorization"] = `Bearer ${provider.apiKey}`;
 		const res = await requestUrl({
-			url: `${endpoint}/v1/models`,
+			url: `${base}/models`,
 			headers,
 			throw: false,
 		});
@@ -156,7 +185,8 @@ export async function probeProvider(provider: AiProvider): Promise<ProbeResult> 
 			return { available: false, models: [], error: `HTTP ${res.status}` };
 		}
 		const data = (res.json as ModelListResponse | undefined)?.data ?? [];
-		return { available: true, models: data.map((m) => m.id ?? "") };
+		const ids = data.map((m) => m.id ?? "");
+		return { available: true, models: provider.kind === "gemini" ? geminiChatModels(ids) : ids };
 	} catch (err) {
 		return { available: false, models: [], error: (err as Error).message };
 	}
@@ -244,11 +274,14 @@ export async function chat(
 			return chatAnthropic(provider, model, req);
 		case "openai":
 		case "openai-compatible":
-			// Streaming is only attempted for openai-compatible (local) endpoints:
-			// cloud OpenAI rejects browser-origin `fetch` on CORS, so it stays on
-			// the buffered `requestUrl` path.
+		case "gemini":
+			// Only openai-compatible servers stream: OpenAI's own API refuses
+			// browser-origin `fetch`, and a refused `fetch` falls back to `requestUrl`.
 			if (req.stream && req.onDelta && provider.kind === "openai-compatible") {
-				return chatOpenAILikeStreaming(provider, model, req);
+				if (!streamRefused.has(provider.id)) {
+					return chatOpenAILikeStreaming(provider, model, req);
+				}
+				req.onResponseStart?.();
 			}
 			return chatOpenAILike(provider, model, req);
 	}
@@ -298,7 +331,7 @@ async function chatAnthropic(
 		.filter((c) => c.type === "text")
 		.map((c) => c.text ?? "")
 		.join("");
-	return { content, raw: json };
+	return { content };
 }
 
 /** Write `max_tokens` (and, where supported, an explicit reasoning cap) onto an
@@ -314,36 +347,80 @@ async function chatAnthropic(
  *  effort level, and a 1024-token budget can map *below* the model's own
  *  default (60 reasoning tokens against 98 unconstrained), making it think less
  *  than it would unconstrained. Headroom alone is the fix. */
-function applyTokenBudget(req: ChatRequest, body: Record<string, unknown>): void {
+function applyTokenBudget(
+	req: ChatRequest,
+	body: Record<string, unknown>,
+	effort: ReasoningEffort | undefined,
+): void {
 	if (!req.maxTokens) return;
-	body.max_tokens = req.maxTokens + (req.reasoningTokens ?? 0);
+	const scale = effort === "high" ? 4 : effort === "medium" ? 2 : 1;
+	body.max_tokens = req.maxTokens + (req.reasoningTokens ?? 0) * scale;
+}
+
+/** Anthropic's thinking controls are a different contract (a token budget that
+ *  must fit inside `max_tokens`), so effort is offered only on OpenAI-shaped kinds. */
+export function supportsReasoningEffort(provider: AiProvider): boolean {
+	return provider.kind !== "anthropic";
+}
+
+/** OpenRouter normalises effort under `reasoning`; everything else here takes
+ *  OpenAI's top-level `reasoning_effort`. */
+function applyReasoningEffort(
+	provider: AiProvider,
+	body: Record<string, unknown>,
+	effort: ReasoningEffort | undefined,
+): void {
+	if (!effort || !supportsReasoningEffort(provider)) return;
+	if (isOpenRouter(provider)) body.reasoning = { effort };
+	else body.reasoning_effort = effort;
+}
+
+function isOpenRouter(provider: AiProvider): boolean {
+	try {
+		return new URL(provider.endpoint ?? "").hostname.endsWith("openrouter.ai");
+	} catch {
+		return false;
+	}
+}
+
+/** Non-reasoning models (gpt-4o-mini among them) 400 on an effort field rather
+ *  than ignoring it, so a rejection naming it is retried once without. */
+function rejectedEffort(status: number, text: string): boolean {
+	return status === 400 && /reasoning/i.test(text);
 }
 
 async function chatOpenAILike(
 	provider: AiProvider,
 	model: string,
 	req: ChatRequest,
+	effort: ReasoningEffort | undefined = provider.reasoningEffort,
 ): Promise<ChatResponse> {
-	const endpoint = endpointFor(provider);
-	if (!endpoint) throw new Error("Endpoint not configured");
+	const base = apiBase(provider);
+	if (!base) throw new Error("Endpoint not configured");
 	const messages = [...req.messages];
 	if (req.systemPrompt) messages.unshift({ role: "system", content: req.systemPrompt });
 	const body: Record<string, unknown> = {
 		model,
 		messages: messages.map(m => ({ role: m.role, content: m.content })),
+		// `fm serve` streams when `stream` is omitted, which this JSON parser can't read.
+		stream: false,
 	};
-	applyTokenBudget(req, body);
+	applyTokenBudget(req, body, effort);
+	applyReasoningEffort(provider, body, effort);
 
 	const headers: Record<string, string> = { "content-type": "application/json" };
 	if (provider.apiKey) headers["Authorization"] = `Bearer ${provider.apiKey}`;
 
 	const res = await requestUrl({
-		url: `${endpoint}/v1/chat/completions`,
+		url: `${base}/chat/completions`,
 		method: "POST",
 		headers,
 		body: JSON.stringify(body),
 		throw: false,
 	});
+	if (effort && rejectedEffort(res.status, res.text)) {
+		return chatOpenAILike(provider, model, req, undefined);
+	}
 	if (res.status >= 400) {
 		throw new Error(`${provider.kind} ${res.status}: ${truncate(res.text)}`);
 	}
@@ -358,12 +435,18 @@ async function chatOpenAILike(
 		const why = (choice as { finish_reason?: string })?.finish_reason;
 		throw new Error(
 			why === "length"
-				? "Model returned no text — the token budget went to reasoning. Try a non-reasoning model."
-				: `Model returned an empty response${why ? ` (${why})` : ""}.`,
+				? "Model returned no text — the token budget went to reasoning. Try a non-reasoning model or a lower reasoning effort."
+				: why === "content_filter"
+					? "The provider withheld the reply. Some models, Gemini among them, refuse answers that closely quote copyrighted text — try a shorter selection."
+					: `Model returned an empty response${why ? ` (${why})` : ""}.`,
 		);
 	}
-	return { content, raw: json };
+	return { content };
 }
+
+/** Providers whose server answered a streaming `fetch` with 403. Apple's
+ *  `fm serve` rejects the renderer's `Origin: app://obsidian.md`; `requestUrl` sends none. */
+const streamRefused = new Set<string>();
 
 /** Streamed variant of {@link chatOpenAILike} for local openai-compatible
  *  servers. Uses `fetch` (not Obsidian's `requestUrl`, which buffers the whole
@@ -379,8 +462,8 @@ async function chatOpenAILikeStreaming(
 	model: string,
 	req: ChatRequest,
 ): Promise<ChatResponse> {
-	const endpoint = endpointFor(provider);
-	if (!endpoint) throw new Error("Endpoint not configured");
+	const base = apiBase(provider);
+	if (!base) throw new Error("Endpoint not configured");
 	const messages = [...req.messages];
 	if (req.systemPrompt) messages.unshift({ role: "system", content: req.systemPrompt });
 	const body: Record<string, unknown> = {
@@ -388,14 +471,16 @@ async function chatOpenAILikeStreaming(
 		messages: messages.map(m => ({ role: m.role, content: m.content })),
 		stream: true,
 	};
-	applyTokenBudget(req, body);
+	const effort = provider.reasoningEffort;
+	applyTokenBudget(req, body, effort);
+	applyReasoningEffort(provider, body, effort);
 
 	const headers: Record<string, string> = { "content-type": "application/json" };
 	if (provider.apiKey) headers["Authorization"] = `Bearer ${provider.apiKey}`;
 
 	let res: Response;
 	try {
-		res = await fetch(`${endpoint}/v1/chat/completions`, {
+		res = await fetch(`${base}/chat/completions`, {
 			method: "POST",
 			headers,
 			body: JSON.stringify(body),
@@ -411,8 +496,17 @@ async function chatOpenAILikeStreaming(
 	// Headers received — for LM Studio this is the instant JIT loading finished.
 	req.onResponseStart?.();
 
+	if (res.status === 403) {
+		streamRefused.add(provider.id);
+		void res.body?.cancel().catch(() => {});
+		return chatOpenAILike(provider, model, req);
+	}
+
 	if (res.status >= 400 || !res.body) {
 		const text = await res.text().catch(() => "");
+		if (effort && rejectedEffort(res.status, text)) {
+			return chatOpenAILike(provider, model, req, undefined);
+		}
 		throw new Error(`${provider.kind} ${res.status}: ${truncate(text)}`);
 	}
 
@@ -420,7 +514,6 @@ async function chatOpenAILikeStreaming(
 	const decoder = new TextDecoder();
 	let buffer = "";
 	let content = "";
-	let lastRaw: unknown = null;
 
 	// SSE frames are newline-delimited `data: {json}` lines; a single frame's
 	// JSON never contains a raw newline, so splitting on "\n" is safe. Any
@@ -439,7 +532,6 @@ async function chatOpenAILikeStreaming(
 			if (payload === "" || payload === "[DONE]") continue;
 			try {
 				const json = JSON.parse(payload) as OpenAIChatResponse;
-				lastRaw = json;
 				const delta = json.choices?.[0]?.delta?.content;
 				if (delta) {
 					content += delta;
@@ -456,7 +548,7 @@ async function chatOpenAILikeStreaming(
 	// Same guard as the buffered path: a stream that carried only reasoning
 	// deltas and no content is a failure, not a blank answer.
 	if (!content.trim()) throw new Error("Model returned an empty response.");
-	return { content, raw: lastRaw };
+	return { content };
 }
 
 /** Is this endpoint a model server on the machine (or the network) rather than
@@ -506,6 +598,7 @@ export function tokenBudget(mode: string): { maxTokens: number; reasoningTokens:
 export function starterModel(kind: ProviderKind): string {
 	if (kind === "anthropic") return "claude-haiku-4-5-20251001";
 	if (kind === "openai") return "gpt-4o-mini";
+	if (kind === "gemini") return "gemini-3.8-flash";
 	return "";
 }
 
@@ -515,6 +608,22 @@ function endpointFor(provider: AiProvider): string {
 		return (provider.endpoint ?? "").replace(/\/$/, "");
 	}
 	return "";
+}
+
+/** Root that `/chat/completions` and `/models` hang off. Gemini's compat layer
+ *  is versioned in its own prefix, so it must not get the `/v1` the others do. */
+function apiBase(provider: AiProvider): string {
+	if (provider.kind === "gemini") return "https://generativelanguage.googleapis.com/v1beta/openai";
+	const endpoint = endpointFor(provider);
+	return endpoint ? `${endpoint}/v1` : "";
+}
+
+/** The compat `/models` list mixes chat models with embedding, image and audio
+ *  ones, and may prefix ids with `models/`, which chat requests reject. */
+function geminiChatModels(ids: string[]): string[] {
+	return ids
+		.map((id) => id.replace(/^models\//, ""))
+		.filter((id) => id.startsWith("gemini-") && !/embedding|image|tts|audio|live/.test(id));
 }
 
 function truncate(s: string, n = 200): string {

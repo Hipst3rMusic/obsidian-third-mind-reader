@@ -3,11 +3,34 @@ import {
 	type PreparedTextWithSegments,
 	type LayoutCursor,
 } from "@chenglou/pretext";
+import { addCapitalFloat, wrapOpening } from "./initials";
+import { CHAPTER_TARGET_ATTR } from "./epub";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
 const BODY_FONT = "15px Labrada, serif";
-const MIN_OPENER_CHARS = 200;
+const MIN_OPENER_CHARS = 180;
+const MAX_PSEUDO_TITLE_CHARS = 80;
+const MAX_PREAMBLE_BLOCKS = 8;
+const FRONT_MATTER_PATTERN = /©|\ball rights reserved\b/i;
+const BACK_MATTER_TITLE = new RegExp(`^(?:${[
+	"(?:subject |general |name )?index(?: of .+)?",
+	"(?:end ?)?notes(?: (?:and|&) (?:sources|references))?",
+	"sources",
+	"references",
+	"works cited",
+	"(?:select(?:ed)? |annotated )?bibliography",
+	"(?:further|suggested|recommended) reading",
+	"glossary",
+	"(?:select(?:ed)? )?discography",
+	"acknowledge?ments?",
+	"about the authors?",
+	"(?:also|other books) by .+",
+	"(?:critical |advance )?praise(?: for .+)?",
+	"permissions",
+	"(?:(?:photo(?:graph)?|illustration|image|text) )?credits",
+	"colophon",
+].join("|")})$`, "i");
 const LEADING_WRAPPER_SELECTOR =
 	'[class*="dropcap" i], [class*="drop-cap" i], [class*="initial" i], [class*="versal" i]';
 /** Broader than LEADING_WRAPPER_SELECTOR (bare "drop" catches e.g. Sounds True's
@@ -22,6 +45,7 @@ export interface ParagraphEntry {
 	paraId: string;                        // "s3-p7"
 	element: HTMLElement;                  // live DOM <p> reference
 	text: string;                          // textContent at preparation time
+	head: string;                          // whitespace-normalised opening of `text`
 	prepared: PreparedTextWithSegments;
 }
 
@@ -48,6 +72,7 @@ export class OffsetMap {
 	 *  happens on book load via `clear()`. */
 	prepareUnit(unitEl: HTMLElement, font: string = BODY_FONT): void {
 		const spineItems = Array.from(unitEl.querySelectorAll<HTMLElement>(".tmr-spine-item"));
+		let added = false;
 		for (const spineItem of spineItems) {
 			const spineIndex = parseInt(spineItem.dataset.spineIndex ?? "0", 10);
 			// Body prose, list items, and leaf blockquotes are all annotatable.
@@ -55,7 +80,7 @@ export class OffsetMap {
 			// registering them lets a selection inside resolve to a CursorRange,
 			// so the GlossBar fires there — and the search index can see them.
 			const blocks = Array.from(spineItem.querySelectorAll<HTMLElement>(REGISTERABLE_BLOCK_SELECTOR));
-			const chapterOpenerIdx = findChapterOpenerIndex(spineItem);
+			const openers = findChapterOpenerIndices(spineItem);
 
 			let paraCount = 0;
 			for (const el of blocks) {
@@ -65,58 +90,49 @@ export class OffsetMap {
 				const paraId = `s${spineIndex}-p${paraCount}`;
 				el.dataset.paraId = paraId;
 
-				// Only genuine prose <p> gets a drop cap (never an <li>): ToC entries,
-				// dedications and epigraphs pass findChapterOpenerIndex but are too
-				// short to decorate. Explicit source drop-cap markup counts as an
-				// opener on its own, for books that style every "heading" as a
-				// classed <p> and leave no h1–h3 for the heuristic to anchor on.
-				const explicitDrop = el.tagName === "P" && hasExplicitDropCap(el);
-				const isChapterOpener =
-					el.tagName === "P" &&
-					(paraCount === chapterOpenerIdx || explicitDrop) &&
-					text.trim().length >= MIN_OPENER_CHARS;
+				decorateBlock(el, text, openers.has(paraCount));
 
-				if (isChapterOpener) {
-					// Source-epub drop caps wrap the first letter in a span/b/i so
-					// we can't rely on ::first-letter landing on the right glyph.
-					// Flatten the leading wrapper before styling.
-					normalizeLeadingWrapper(el);
-					el.classList.add("tmr-drop-cap");
-				} else if (explicitDrop) {
-					// Too short for our treatment, but still flatten: the wrapper's
-					// surviving inline float/negative margins would otherwise render
-					// the glyph as a broken mini-float (the "superscript" bug).
-					normalizeLeadingWrapper(el);
-				}
-
-				const prepared = prepareWithSegments(text, font);
-
-				const entry: ParagraphEntry = {
-					paraId,
-					element: el,
-					text,
-					prepared,
-				};
+				const entry = paragraphEntry(paraId, el, text, font);
 
 				// Re-preparing a unit (after cache eviction + re-render) overwrites
 				// the entry — that refreshes the live element reference — but must
 				// not append the paraId again or orderedIds grows every re-mount.
-				if (!this.entries.has(paraId)) this.orderedIds.push(paraId);
+				if (!this.entries.has(paraId)) {
+					this.orderedIds.push(paraId);
+					added = true;
+				}
 				this.entries.set(paraId, entry);
 				paraCount++;
 			}
 		}
+		if (added) this.orderedIds.sort(compareParaIds);
+	}
+
+	/** Release the paragraphs of a unit whose DOM was evicted. Entries already
+	 *  re-pointed at a newer render of the same paragraph are kept. */
+	forgetUnit(unitEl: HTMLElement): void {
+		const gone = new Set<string>();
+		for (const el of Array.from(unitEl.querySelectorAll<HTMLElement>("[data-para-id]"))) {
+			const paraId = el.dataset.paraId;
+			if (paraId && this.entries.get(paraId)?.element === el) {
+				this.entries.delete(paraId);
+				gone.add(paraId);
+			}
+		}
+		if (gone.size > 0) this.orderedIds = this.orderedIds.filter((id) => !gone.has(id));
 	}
 
 	/** Convert a DOM Selection to a CursorRange (for highlight creation).
 	 *  Supports both single-paragraph and cross-paragraph selections. For
 	 *  cross-paragraph ranges `endParaId` is set on the returned CursorRange. */
-	selectionToCursors(sel: Selection): CursorRange | null {
-		if (sel.isCollapsed || sel.rangeCount === 0) return null;
-		const range = sel.getRangeAt(0);
+	selectionToCursors(sel: Selection, range = sel.rangeCount ? sel.getRangeAt(0) : null): CursorRange | null {
+		if (!range || range.collapsed) return null;
+		const from = textBoundary(range, "start");
+		const to = textBoundary(range, "end");
+		if (!from || !to) return null;
 
-		const startP = findParentParagraph(range.startContainer);
-		const endP = findParentParagraph(range.endContainer);
+		const startP = findParentParagraph(from.node);
+		const endP = findParentParagraph(to.node);
 		if (!startP || !endP) return null;
 
 		const paraId = startP.dataset.paraId;
@@ -125,7 +141,7 @@ export class OffsetMap {
 		const startEntry = this.entries.get(paraId);
 		if (!startEntry) return null;
 
-		const startOffset = getCharOffsetInParagraph(startP, range.startContainer, range.startOffset);
+		const startOffset = getCharOffsetInParagraph(startP, from.node, from.offset);
 		if (startOffset < 0) return null;
 
 		const start = charOffsetToCursor(startEntry.prepared.segments, startOffset);
@@ -135,7 +151,7 @@ export class OffsetMap {
 		if (!endParaId) return null;
 
 		if (endParaId === paraId) {
-			const endOffset = getCharOffsetInParagraph(endP, range.endContainer, range.endOffset);
+			const endOffset = getCharOffsetInParagraph(endP, to.node, to.offset);
 			if (endOffset < 0) return null;
 			const end = charOffsetToCursor(startEntry.prepared.segments, endOffset);
 			if (!end) return null;
@@ -144,7 +160,7 @@ export class OffsetMap {
 
 		const endEntry = this.entries.get(endParaId);
 		if (!endEntry) return null;
-		const endOffset = getCharOffsetInParagraph(endP, range.endContainer, range.endOffset);
+		const endOffset = getCharOffsetInParagraph(endP, to.node, to.offset);
 		if (endOffset < 0) return null;
 		const end = charOffsetToCursor(endEntry.prepared.segments, endOffset);
 		if (!end) return null;
@@ -279,14 +295,13 @@ export class OffsetMap {
 	 *  recovery. */
 	findParaIdByPrefix(prefix: string, hintParaId?: string): string | null {
 		if (!prefix) return hintParaId && this.entries.has(hintParaId) ? hintParaId : null;
-		const norm = (s: string) => s.replace(/\s+/g, " ").trim();
-		const needle = norm(prefix);
+		const needle = normaliseSpace(prefix);
 		if (hintParaId) {
 			const hint = this.entries.get(hintParaId);
-			if (hint && norm(hint.text).startsWith(needle)) return hintParaId;
+			if (hint && hint.head.startsWith(needle)) return hintParaId;
 		}
 		for (const [paraId, entry] of this.entries) {
-			if (norm(entry.text).startsWith(needle)) return paraId;
+			if (entry.head.startsWith(needle)) return paraId;
 		}
 		return null;
 	}
@@ -307,9 +322,77 @@ export class OffsetMap {
 	}
 }
 
+/** Pretext measures every word on a canvas, and only selections and highlights
+ *  read the result, so a paragraph is prepared the first time one of them asks. */
+function paragraphEntry(paraId: string, element: HTMLElement, text: string, font: string): ParagraphEntry {
+	let prepared: PreparedTextWithSegments | null = null;
+	return {
+		paraId,
+		element,
+		text,
+		head: normalisedHead(text),
+		get prepared() {
+			if (!prepared) prepared = prepareWithSegments(text, font);
+			return prepared;
+		},
+	};
+}
+
+const HEAD_SOURCE_CHARS = 400;
+const HEAD_MIN_CHARS = 128;
+
+function normaliseSpace(text: string): string {
+	return text.replace(/\s+/g, " ").trim();
+}
+
+/** A prefix of `normaliseSpace(text)` at least HEAD_MIN_CHARS long (or all of
+ *  it), so prefix matching never has to normalise a whole paragraph. */
+function normalisedHead(text: string): string {
+	const head = normaliseSpace(text.slice(0, HEAD_SOURCE_CHARS));
+	return head.length >= HEAD_MIN_CHARS || text.length <= HEAD_SOURCE_CHARS ? head : normaliseSpace(text);
+}
+
+function compareParaIds(a: string, b: string): number {
+	const pa = /^s(\d+)-p(\d+)$/.exec(a);
+	const pb = /^s(\d+)-p(\d+)$/.exec(b);
+	if (!pa || !pb) return 0;
+	return Number(pa[1]) - Number(pb[1]) || Number(pa[2]) - Number(pb[2]);
+}
+
 // ─── Chapter opener detection ────────────────────────────────────────────────
 
 const HEADING_SELECTOR = "h1, h2, h3, [epub\\:type='title'], [data-epub-type='title']";
+
+/** The same opener decoration prepareUnit applies, for a rendered copy that is
+ *  never prepared (page measurement), so its line breaks match the mounted page. */
+export function decorateChapterOpeners(root: HTMLElement): void {
+	for (const spineItem of Array.from(root.querySelectorAll<HTMLElement>(".tmr-spine-item"))) {
+		const openers = findChapterOpenerIndices(spineItem);
+		let paraCount = 0;
+		for (const el of Array.from(spineItem.querySelectorAll<HTMLElement>(REGISTERABLE_BLOCK_SELECTOR))) {
+			if (!isRegisterableBlock(el)) continue;
+			decorateBlock(el, el.textContent ?? "", openers.has(paraCount));
+			paraCount++;
+		}
+	}
+}
+
+/** Only prose <p> openers get a cap: ToC entries and epigraphs are too short. Source
+ *  drop-cap wrappers are flattened even then, or their float renders as a broken mini-float. */
+function decorateBlock(el: HTMLElement, text: string, atOpenerIndex: boolean): void {
+	const explicitDrop = el.tagName === "P" && hasExplicitDropCap(el);
+	const isChapterOpener =
+		el.tagName === "P" && (atOpenerIndex || explicitDrop) && text.trim().length >= MIN_OPENER_CHARS;
+	if (isChapterOpener) {
+		normalizeLeadingWrapper(el);
+		el.classList.add("tmr-drop-cap");
+		el.style.removeProperty("text-indent");
+		wrapOpening(el);
+		addCapitalFloat(el);
+	} else if (explicitDrop) {
+		normalizeLeadingWrapper(el);
+	}
+}
 
 /**
  * Flatten a source epub's own drop-cap markup (`<p><span class="dropcap">W</span>
@@ -319,10 +402,8 @@ const HEADING_SELECTOR = "h1, h2, h3, [epub\\:type='title'], [data-epub-type='ti
  * giving the "first letter as superscript, second letter enlarged" bug.
  */
 function normalizeLeadingWrapper(p: HTMLElement): void {
-	const first = p.firstElementChild as HTMLElement | null;
+	const first = leadingElement(p);
 	if (!first) return;
-	// Only consider inline wrappers at the very start — no intervening text.
-	if (p.firstChild !== first) return;
 	const isLeadingWrapper =
 		first.matches(LEADING_WRAPPER_SELECTOR) ||
 		// Short inline element with a single grapheme, common naked-dropcap shape.
@@ -333,6 +414,21 @@ function normalizeLeadingWrapper(p: HTMLElement): void {
 	first.replaceWith(text);
 }
 
+/** The paragraph's first element when no text precedes it. Empty elements such as
+ *  page-number anchors (`<a id="page195"/>`) are skipped: they sit before many source caps. */
+function leadingElement(p: HTMLElement): HTMLElement | null {
+	for (const node of Array.from(p.childNodes)) {
+		if (node.nodeType === Node.TEXT_NODE) {
+			if ((node.textContent ?? "").trim()) return null;
+			continue;
+		}
+		if (!(node instanceof HTMLElement)) continue;
+		if (!node.textContent && !node.querySelector("img, svg")) continue;
+		return node;
+	}
+	return null;
+}
+
 /**
  * True when the paragraph opens with the source epub's own drop-cap markup: a
  * leading inline wrapper whose class says drop-cap-ish and whose content is a
@@ -341,8 +437,8 @@ function normalizeLeadingWrapper(p: HTMLElement): void {
  * normalizeLeadingWrapper accepts stays gated behind heading-based detection.
  */
 function hasExplicitDropCap(p: HTMLElement): boolean {
-	const first = p.firstElementChild as HTMLElement | null;
-	if (!first || p.firstChild !== first) return false;
+	const first = leadingElement(p);
+	if (!first) return false;
 	return (
 		first.matches(EXPLICIT_DROP_SELECTOR) &&
 		(first.textContent ?? "").trim().length <= 2
@@ -350,7 +446,7 @@ function hasExplicitDropCap(p: HTMLElement): boolean {
 }
 
 /** The blocks prepareUnit registers as paragraphs. Every walk that predicts
- *  paraIds (prepareUnit, findChapterOpenerIndex, the book-search index) must
+ *  paraIds (prepareUnit, findChapterOpenerIndices, the book-search index) must
  *  query this same selector or the counts drift. */
 export const REGISTERABLE_BLOCK_SELECTOR = "p, li, blockquote, div";
 
@@ -378,34 +474,60 @@ export function isRegisterableBlock(el: HTMLElement): boolean {
 	return false;
 }
 
-/** Index (among registerable blocks) of the first paragraph following a heading
- *  in this spine item, or -1 when there is no heading — title, copyright and
- *  dedication pages don't get drop caps. */
-function findChapterOpenerIndex(spineItem: HTMLElement): number {
-	const headings = spineItem.querySelectorAll(HEADING_SELECTOR);
-	if (headings.length === 0) return -1;
-
-	const lastHeading = headings[headings.length - 1];
-	let node: Element | null = lastHeading;
-
-	while (node) {
-		const nextP = walkToNextParagraph(node, spineItem);
-		if (nextP) {
-			// Count the opener's index among the same blocks prepareUnit registers,
-			// so it matches paraCount even when a list precedes it.
-			const blocks = Array.from(spineItem.querySelectorAll<HTMLElement>(REGISTERABLE_BLOCK_SELECTOR));
-			let nonEmptyIdx = 0;
-			for (const el of blocks) {
-				if (!isRegisterableBlock(el)) continue;
-				if (el === nextP) return nonEmptyIdx;
-				nonEmptyIdx++;
-			}
-			return -1;
-		}
-		break;
+/** Indices (among registerable blocks) of the chapter openers in this spine item:
+ *  the first paragraph after each chapter-level ToC target, plus the first after a
+ *  heading. Empty for title, copyright, dedication and back-matter pages. */
+function findChapterOpenerIndices(spineItem: HTMLElement): Set<number> {
+	const blocks = Array.from(spineItem.querySelectorAll<HTMLElement>(REGISTERABLE_BLOCK_SELECTOR))
+		.filter(isRegisterableBlock);
+	const headings = Array.from(spineItem.querySelectorAll(HEADING_SELECTOR));
+	const targets = Array.from(spineItem.querySelectorAll<HTMLElement>(`[${CHAPTER_TARGET_ATTR}]`));
+	if (headings.length === 0) {
+		const idx = findHeadinglessOpenerIndex(blocks, spineItem);
+		return new Set(idx < 0 ? [] : [idx]);
 	}
 
+	const openers = new Set<number>();
+	const add = (p: HTMLElement | null): void => {
+		const idx = p ? blocks.indexOf(p) : -1;
+		if (idx >= 0) openers.add(idx);
+	};
+	for (const target of targets) {
+		const heading = target.closest(HEADING_SELECTOR) ?? target.querySelector(HEADING_SELECTOR);
+		if (heading && !isBackMatterTitle(heading.textContent)) add(walkToNextParagraph(heading, spineItem));
+	}
+	// A heading followed by a short block (an epigraph, a part's motto) defers to the next heading.
+	for (const heading of headings) {
+		if (isBackMatterTitle(heading.textContent)) break;
+		const p = walkToNextParagraph(heading, spineItem);
+		if (p && (p.textContent ?? "").trim().length >= MIN_OPENER_CHARS) {
+			add(p);
+			break;
+		}
+	}
+	return openers;
+}
+
+/** For books whose chapter titles are styled <p>s rather than h1–h3: the spine
+ *  item must open with a short title-like block, and the opener is the first
+ *  long <p> within the next few blocks (room for a subtitle or epigraph). */
+function findHeadinglessOpenerIndex(blocks: HTMLElement[], spineItem: HTMLElement): number {
+	if (FRONT_MATTER_PATTERN.test(spineItem.textContent ?? "")) return -1;
+	const title = (blocks[0]?.textContent ?? "").trim();
+	if (!title || title.length > MAX_PSEUDO_TITLE_CHARS || /[.,;:…"”’]$/.test(title)) return -1;
+	if (isBackMatterTitle(title)) return -1;
+
+	const limit = Math.min(blocks.length, MAX_PREAMBLE_BLOCKS + 1);
+	for (let i = 1; i < limit; i++) {
+		const text = (blocks[i].textContent ?? "").trim();
+		if (text.length < MIN_OPENER_CHARS) continue;
+		return blocks[i].tagName === "P" && !/^[\d[(]/.test(text) ? i : -1;
+	}
 	return -1;
+}
+
+export function isBackMatterTitle(title: string | null): boolean {
+	return BACK_MATTER_TITLE.test((title ?? "").replace(/\s+/g, " ").trim().replace(/[.:]$/, ""));
 }
 
 /** Walk DOM forward from `start` to find the next <p> element within `boundary`. */
@@ -442,6 +564,25 @@ function findParentParagraph(node: Node): HTMLElement | null {
 		current = current.parentNode;
 	}
 	return null;
+}
+
+/** A selection's edge, moved in to the text it takes in. A drag from a painted capital
+ *  starts on an element, and one that overshoots ends at the start of the next block. */
+function textBoundary(range: Range, edge: "start" | "end"): { node: Text; offset: number } | null {
+	const atStart = edge === "start";
+	const node = atStart ? range.startContainer : range.endContainer;
+	const offset = atStart ? range.startOffset : range.endOffset;
+	if (node.instanceOf(Text) && (atStart ? node.data.slice(offset) : node.data.slice(0, offset)).trim()) return { node, offset };
+
+	const walker = document.createTreeWalker(range.commonAncestorContainer, NodeFilter.SHOW_TEXT);
+	let last: Text | null = null;
+	let current: Text | null;
+	while ((current = walker.nextNode() as Text | null)) {
+		if (current === node || !current.data.trim() || !range.intersectsNode(current)) continue;
+		if (atStart) return { node: current, offset: 0 };
+		last = current;
+	}
+	return last && { node: last, offset: last.length };
 }
 
 /** Compute the character offset from the start of a paragraph to a position

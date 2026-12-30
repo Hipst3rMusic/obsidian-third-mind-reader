@@ -148,7 +148,7 @@ settings:
 	--tmr-c-explain:      var(--tmr-user-explain, var(--color-yellow, #ac9c5d));
 	--tmr-c-examine:      var(--tmr-user-examine, var(--color-cyan, #6396a2));
 	--tmr-c-emphasise:    var(--tmr-user-emphasise, var(--color-green, #50805c));
-	--tmr-c-enquiry:      var(--tmr-user-enquiry, #8c8787);
+	--tmr-c-enquiry:      var(--tmr-pick-enquiry, var(--tmr-user-enquiry, #8c8787));
 	/* Bookmarks — DLS `--bookmark` / HipAnima. Obsidian's extended orange
 	   when 3C is off, the DLS shade itself when it's on (same in both 3C
 	   themes, which is why the two blocks below agree). */
@@ -161,7 +161,7 @@ settings:
 	--tmr-border-exclaim: color-mix(in srgb, var(--tmr-c-exclaim-icon) 33%, transparent);
 	--tmr-border-explain: color-mix(in srgb, var(--tmr-c-explain) 33%, transparent);
 	--tmr-border-examine: color-mix(in srgb, var(--tmr-c-examine) 33%, transparent);
-	--tmr-border-enquiry: color-mix(in srgb, #a7a3a5 33%, transparent);
+	--tmr-border-enquiry: color-mix(in srgb, var(--tmr-pick-enquiry, #a7a3a5) 33%, transparent);
 
 	/* shape & type */
 	--radius-min: 9px;
@@ -230,7 +230,7 @@ settings:
 	--tmr-c-explain:      var(--tmr-user-explain, #ac9c5d);
 	--tmr-c-examine:      var(--tmr-user-examine, #6396a2);
 	--tmr-c-emphasise:    var(--tmr-user-emphasise, #50805c);
-	--tmr-c-enquiry:      var(--tmr-user-enquiry, #8c8787);
+	--tmr-c-enquiry:      var(--tmr-pick-enquiry, var(--tmr-user-enquiry, #8c8787));
 	--tmr-c-bookmark:     var(--tmr-user-bookmark, #90594e);
 
 	/* user-tunable vars from Minimal/Style-Settings: force-set in 3C so
@@ -295,11 +295,11 @@ settings:
 	--tmr-c-explain:      var(--tmr-user-explain, #ac9c5d);
 	--tmr-c-examine:      var(--tmr-user-examine, #6396a2);
 	--tmr-c-emphasise:    var(--tmr-user-emphasise, #50805c);
-	--tmr-c-enquiry:      var(--tmr-user-enquiry, #8c8787);
+	--tmr-c-enquiry:      var(--tmr-pick-enquiry, var(--tmr-user-enquiry, #8c8787));
 	--tmr-c-bookmark:     var(--tmr-user-bookmark, #90594e);
 	/* Enquiry's neutral border reads too faint on light Empire surfaces — the
 	   DLS doubles its alpha there (design token #a6a2a4a8 vs …54 in dark). */
-	--tmr-border-enquiry: color-mix(in srgb, #a7a3a5 66%, transparent);
+	--tmr-border-enquiry: color-mix(in srgb, var(--tmr-pick-enquiry, #a7a3a5) 66%, transparent);
 
 	/* user-tunable vars — light-mode DLS picks */
 	--h2-color: #6f7654;             /* Dusk-600 */
@@ -386,18 +386,18 @@ body.is-phone .workspace-leaf-content[data-type="tmr-library"] .view-content {
 	display: flex;
 	flex-direction: column;
 	height: 100%;
-	/* !important needed to win against Obsidian's parent-scoped .view-content
-	   background rule, which has higher specificity than .tmr-root alone. */
-	background-color: var(--background) !important;
 	color: var(--foreground);
-	/* !important: Obsidian's .view-content sets overflow: auto at the same
-	   specificity and wins by load order. Without this, the highlights
-	   panel's translateX(100%) off-screen state extends scrollWidth, and
-	   Obsidian auto-scrolls the container to bring it into view, producing
-	   the "panel gradually slides open during navigation" bug. */
-	overflow: hidden !important;
 	position: relative;
 	contain: layout paint;
+}
+
+/* Obsidian paints `.workspace-split.mod-root .view-content` (0,3,0) and gives
+   `.workspace-leaf-content .view-content` `overflow: auto`. A visible overflow
+   lets the off-screen Highlights panel widen scrollWidth, and Obsidian then
+   scrolls the pane to reveal it. */
+.workspace-leaf-content[data-type] > .view-content.tmr-root {
+	background-color: var(--background);
+	overflow: hidden;
 }
 
 /* ── Spread ─────────────────────────────────────────────────────────────────── */
@@ -454,8 +454,26 @@ body.is-mobile .tmr-spread {
 }
 
 /* Settings → Appearance → Neighbouring pages. */
-.tmr-root.tmr-adjacent-hidden .tmr-spread {
+.tmr-root:is(.tmr-adjacent-hidden, .tmr-stacked) .tmr-spread {
 	overflow-clip-margin: content-box;
+}
+
+/* Desktop's vertical turn, run by spread-slide.ts. The copy waits just below the page,
+   where the browser keeps its text painted, so the first turn isn't held up. */
+.tmr-content.tmr-slide-copy {
+	position: absolute;
+	pointer-events: none;
+	user-select: none;
+	-webkit-user-select: none;
+	transition: none;
+}
+
+.tmr-content.tmr-slide-parked {
+	translate: 0 calc(100% + 4rem);
+}
+
+.tmr-slide-edges {
+	inset: 2.0625rem 0 1rem;
 }
 
 /* Muted: the neighbouring pages' text, ranged by updateAdjacentMute() in main.ts,
@@ -524,6 +542,34 @@ body.is-mobile .tmr-content {
 
    Horizontal insets are 0 in portrait but real in landscape on a notched
    phone, where the camera housing eats one edge of the reading column. */
+/* Obsidian 1.16 draws its controls natively and keeps the web navbar invisible. In our views
+   native-chrome.ts hides the native ones, so the web navbar comes back, minus their hide rule. */
+body.has-native-chrome.is-phone.tmr-web-nav:not(.is-screenshotting) .mobile-navbar {
+	visibility: visible;
+}
+
+body.tmr-web-nav .mobile-navbar {
+	opacity: 1;
+	translate: none;
+}
+
+/* 1.16 slides the navbar with `translate`, earlier versions with `transform`; ours is `transform`. */
+body.is-phone .mobile-navbar:not(.is-sliding-sidebar) {
+	transition: opacity 0.2s ease-in-out, margin-bottom 0.25s ease-in-out, translate 0.3s ease-out, transform 0.3s ease-out;
+}
+
+/* Obsidian leaves the invisible navbar in place. Parked off-screen, it slides in when a view of ours opens. */
+body.has-native-chrome.is-phone:not(.tmr-web-nav) .mobile-navbar:not(.is-sliding-sidebar) {
+	transform: translateY(calc(var(--navbar-height) + var(--navbar-bottom-offset)));
+	opacity: 0;
+	transition: opacity 0.2s ease-in-out, transform 0.3s ease-out, visibility 0s 0.3s;
+}
+
+/* With a native sheet's keyboard up, the page runs on behind the sheet. */
+body.is-mobile.tmr-sheet-keyboard .app-container {
+	max-height: none;
+}
+
 /* Immersive reading: the navbar slides out of the way while the chrome is down.
    Deliberately NOT Obsidian's `is-hidden-nav` — that class is the precondition
    its own `restoreNavigation()` checks, and a window-level mousedown listener
@@ -540,10 +586,20 @@ body.is-mobile .tmr-content {
    `getNavbarSlot()` reads offsetTop/offsetHeight precisely because they ignore
    this transform — the docked GlossBar has to know where the slot *is* while the
    navbar is parked off-screen. */
-body.tmr-immersive .mobile-navbar {
+body:is(.tmr-immersive, .tmr-nav-away) .mobile-navbar {
 	transform: translateY(calc(var(--navbar-height) + var(--navbar-bottom-offset)));
 	opacity: 0;
 	pointer-events: none;
+}
+
+/* Chapter progress painted onto the navbar (ReaderView.syncNavbarFill). The
+   second layer restates Obsidian's own `.is-phone .mod-raised` background. */
+body.tmr-navbar-fill .mobile-navbar {
+	background:
+		linear-gradient(to right,
+			color-mix(in srgb, var(--tmr-navbar-fill-color) 50%, transparent) var(--tmr-navbar-fill-edge),
+			transparent var(--tmr-navbar-fill-edge)) no-repeat,
+		var(--raised, var(--raised-background));
 }
 
 body.is-mobile .tmr-root {
@@ -670,6 +726,83 @@ body.is-mobile .tmr-root.tmr-kbd-frozen .tmr-spread {
 	column-rule: none;
 }
 
+/* Vertical pages: the chapter is one tall column and the spread scrolls it. The
+   insets keep a moving page out of the bands the padding reserves. */
+.tmr-spread.tmr-vertical {
+	overflow: hidden auto;
+	overscroll-behavior: contain;
+	scrollbar-width: none;
+	touch-action: none;
+	clip-path: inset(var(--tmr-page-top, 0px) 0 var(--tmr-page-bottom, 0px));
+}
+
+.tmr-spread.tmr-vertical::-webkit-scrollbar {
+	display: none;
+}
+
+/* A moving page dissolves into the page colour at both ends. This is a layer on top, not a
+   mask, so a frame of the turn costs a change of opacity and no repainting of the text. */
+.tmr-page-edges {
+	--fade: min(6rem, 16%);
+	position: absolute;
+	inset-inline: 0;
+	pointer-events: none;
+	opacity: 0;
+	background:
+		linear-gradient(var(--background), color-mix(in srgb, var(--background) 65%, transparent) 40%, transparent) top / 100% var(--fade) no-repeat,
+		linear-gradient(to top, var(--background), color-mix(in srgb, var(--background) 65%, transparent) 40%, transparent) bottom / 100% var(--fade) no-repeat;
+}
+
+.tmr-page-foot {
+	background: linear-gradient(to top, var(--background), color-mix(in srgb, var(--background) 65%, transparent) 40%, transparent) bottom / 100% var(--fade) no-repeat;
+}
+
+.tmr-page-veil {
+	background: var(--background);
+}
+
+.tmr-page-cover {
+	position: absolute;
+	inset-inline: 0;
+	z-index: 1;
+	pointer-events: none;
+	background: var(--background);
+}
+
+/* A clip also turns touches away. This lies behind the box, so that a swipe starting on the
+   blank rest of a page still turns it. */
+.tmr-page-rest {
+	position: absolute;
+	inset-inline: 0;
+	touch-action: none;
+	user-select: none;
+	-webkit-user-select: none;
+}
+
+/* WebKit would end a selection dragged below the page on it, at the chapter's start.
+   Turning its pointer events off does not stop that. */
+.tmr-page-rest.tmr-page-free {
+	display: none;
+}
+
+/* While text is selected the browser scrolls, so a selection can run past the page. */
+.tmr-spread.tmr-vertical.tmr-page-free {
+	touch-action: pan-y;
+}
+
+/* flow-root keeps a chapter's first margin inside the column the pages are measured from. */
+.tmr-spread.tmr-vertical .tmr-content {
+	display: flow-root;
+	height: auto;
+	transition: none;
+	will-change: auto;
+}
+
+.tmr-spread.tmr-vertical .tmr-content :is(img, svg) {
+	max-height: var(--tmr-page-height);
+	object-fit: contain;
+}
+
 /* Short sections that couldn't pair with a neighbour (title pages, part headers,
    etc.) render as a single centered column at reading width rather than sitting
    in the left column of an otherwise empty two-page spread. */
@@ -685,6 +818,14 @@ body.is-mobile .tmr-root.tmr-kbd-frozen .tmr-spread {
    front-matter pages pair up naturally into two-page spreads. */
 .tmr-spine-item + .tmr-spine-item {
 	break-before: column;
+}
+
+/* Justification is the book's own (kept as an inline text-align), so hyphenate
+   only there, and only once a language is known. */
+.tmr-spine-item[lang] [style*="text-align: justify" i],
+.tmr-spine-item[lang] [style*="text-align:justify" i] {
+	-webkit-hyphens: auto;
+	hyphens: auto;
 }
 
 /* ── Typography ────────────────────────────────────────────────────────────── */
@@ -714,6 +855,7 @@ body.is-mobile .tmr-root.tmr-kbd-frozen .tmr-spread {
 	font-size: 1.889em;
 	color: var(--foreground);
 	margin-bottom: 2rem;
+	break-after: avoid;
 }
 
 .tmr-content h2 {
@@ -742,22 +884,192 @@ body.is-mobile .tmr-root.tmr-kbd-frozen .tmr-spread {
 	widows: 2;
 }
 
-.tmr-content p.tmr-drop-cap::first-letter {
-	/* WebKit shipped this prefixed for years before adopting the standard name,
-	   and Blink only ever had the standard one (verified: this Chromium supports
-	   `initial-letter` and not `-webkit-initial-letter`). Desktop renders drop
-	   caps correctly and iOS doesn't, with the same class applied — so the
-	   missing prefix is the first thing to rule out. Prefixed first, so the
-	   standard property wins wherever both are understood.
+/* WebKit miscounts characters in a paragraph styled through ::first-letter and puts
+   selections in the wrong place, so there the cap is a float on a real element. */
+@supports not (-webkit-initial-letter: 2) {
+	.tmr-root:not(.tmr-caps-off) .tmr-content p.tmr-drop-cap:not(.tmr-has-capital)::first-letter {
+		initial-letter: 2;
+		margin-right: 4px;
+		font-family: var(--font-primary);
+		color: var(--foreground);
+	}
 
-	   Unverified on device; if drop caps are still absent, the next suspect is
-	   WebKit's handling of `initial-letter` inside CSS multicol, which the
-	   reading column always is. */
-	-webkit-initial-letter: 2;
-	initial-letter: 2;
-	margin-right: 4px;
-	font-family: var(--font-primary);
-	color: var(--foreground);
+	.tmr-root.tmr-3c-mode:not(.tmr-caps-off) .tmr-content p.tmr-drop-cap:not(.tmr-has-capital)::first-letter {
+		font-weight: 900;
+	}
+}
+
+/* A point inside a canvas is outside the text to both engines, so no selection can start there. */
+.tmr-content .tmr-capital canvas {
+	pointer-events: none;
+}
+
+/* Drawn by `tintCapitals` where the engine leaves the capital bare or tints it out of place. */
+.tmr-capital-tint {
+	position: absolute;
+	z-index: 1;
+	pointer-events: none;
+	background: var(--text-selection, rgba(120, 150, 220, 0.4));
+}
+
+.tmr-slide-copy .tmr-capital-tint {
+	display: none;
+}
+
+@supports not (-webkit-initial-letter: 2) {
+	.tmr-content .tmr-opening-letter::selection {
+		background: transparent;
+	}
+}
+
+@supports (-webkit-initial-letter: 2) {
+	.tmr-root:not(.tmr-caps-off) .tmr-content p.tmr-drop-cap:not(.tmr-has-capital) .tmr-opening-letter {
+		float: left;
+		margin-right: 4px;
+		font-family: var(--font-primary);
+		font-size: 3.4em;
+		line-height: calc(var(--tmr-line-height, 1.65) * 2 / 3.4);
+		color: var(--foreground);
+	}
+
+	.tmr-root.tmr-3c-mode:not(.tmr-caps-off) .tmr-content p.tmr-drop-cap:not(.tmr-has-capital) .tmr-opening-letter {
+		font-weight: 900;
+	}
+}
+
+.tmr-content p.tmr-has-capital .tmr-opening-letter {
+	font-size: 0;
+}
+
+/* The cap float is three lines tall: with fewer left on the page it would jump
+   to the next one and leave its paragraph behind. WebKit ignores orphans. */
+.tmr-content p.tmr-has-capital {
+	orphans: 3;
+}
+
+/* Sized before anything is drawn: page measurement sees the same float the reader paints into. */
+.tmr-content .tmr-capital {
+	float: left;
+	user-select: text;
+	-webkit-user-select: text;
+	cursor: text;
+	width: calc(3lh - 0.3em);
+	height: calc(3lh - 0.3em);
+	margin: 0.15em 0.3em 0 0;
+	shape-outside: margin-box;
+}
+
+.tmr-content .tmr-capital canvas {
+	display: block;
+	width: 100%;
+	height: 100%;
+	opacity: 0;
+}
+
+.tmr-capital {
+	--capital-grow: 1600;
+	position: relative;
+	user-select: none;
+}
+
+.tmr-content .tmr-capital.is-painted canvas {
+	opacity: 1;
+}
+
+.tmr-capital-picker {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+	gap: var(--size-4-2);
+	margin-top: var(--size-4-3);
+}
+
+.modal.tmr-capital-modal {
+	overflow: hidden;
+}
+
+.modal.tmr-capital-modal .modal-content {
+	display: flex;
+	flex-direction: column;
+	min-height: 0;
+	overflow: hidden;
+}
+
+.modal.tmr-capital-modal .modal-content > * {
+	flex-shrink: 0;
+}
+
+/* The padding keeps the selected tile's ring from being clipped by the scroller. */
+.modal.tmr-capital-modal .tmr-capital-picker {
+	flex: 0 1 auto;
+	min-height: 0;
+	padding: 2px;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+}
+
+.tmr-capital-picker .tmr-capital-tile {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: var(--size-4-2);
+	height: auto;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-m);
+	background: var(--background-primary);
+	box-shadow: none;
+}
+
+.tmr-capital-picker button.tmr-capital-tile {
+	padding: var(--size-4-3) var(--size-4-2);
+}
+
+.tmr-capital-picker .tmr-capital-tile.is-selected {
+	border-color: var(--interactive-accent);
+	box-shadow: 0 0 0 1px var(--interactive-accent);
+}
+
+.tmr-capital-tile-preview {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 64px;
+	height: 64px;
+}
+
+.tmr-capital-tile-preview .tmr-capital {
+	display: block;
+	width: 64px;
+	height: 64px;
+}
+
+.tmr-capital-tile-preview .tmr-capital canvas {
+	display: block;
+	width: 100%;
+	height: 100%;
+}
+
+.tmr-capital-tile-letter {
+	font-family: var(--font-text);
+	font-size: 52px;
+	font-weight: 700;
+	line-height: 1;
+	color: var(--text-normal);
+}
+
+.tmr-capital-tile-letter.is-muted {
+	color: var(--text-faint);
+}
+
+.tmr-capital-tile-letter.is-plain {
+	font-size: 20px;
+	font-weight: 400;
+}
+
+.tmr-capital-tile-label {
+	font-size: var(--font-ui-smaller);
+	color: var(--text-muted);
+	text-align: center;
+	white-space: normal;
 }
 
 .tmr-content code,
@@ -873,7 +1185,6 @@ body.is-mobile .tmr-root.tmr-kbd-frozen .tmr-spread {
 .tmr-root.tmr-3c-mode .tmr-content i  { color: var(--italic-color); }
 .tmr-root.tmr-3c-mode .tmr-content strong,
 .tmr-root.tmr-3c-mode .tmr-content b  { color: var(--bold-color); }
-.tmr-root.tmr-3c-mode .tmr-content p.tmr-drop-cap::first-letter { font-weight: 900; }
 
 /* ── Images ─────────────────────────────────────────────────────────────────── */
 
@@ -889,6 +1200,23 @@ body.is-mobile .tmr-root.tmr-kbd-frozen .tmr-spread {
 .tmr-content figure {
 	break-inside: avoid-column;
 	margin: 1.5em 0;
+}
+
+/* Screen-reader-only text flagged by epub.ts isVisuallyHidden(). */
+.tmr-content [data-epub-sr-only] {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+	white-space: nowrap;
+}
+
+/* Visible print-page markers ("page 95 →"): the book styles them small and grey,
+   and that styling is stripped with the rest, so restore it here. */
+.tmr-content :is([role="doc-pagebreak"], [epub\:type~="pagebreak"]) {
+	font-size: 0.75em;
+	color: var(--text-faint);
 }
 
 /* ── Links ───────────────────────────────────────────────────────────────────── */
@@ -1040,6 +1368,7 @@ body.is-mobile .tmr-root.tmr-kbd-frozen .tmr-spread {
 .tmr-saved-highlight-rect[data-mode="examine"]   { background: color-mix(in srgb, var(--tmr-c-examine) var(--tmr-highlight-strength, 20%), transparent); }
 .tmr-saved-highlight-rect[data-mode="emphasise"] { background: color-mix(in srgb, var(--tmr-c-emphasise) var(--tmr-highlight-strength, 20%), transparent); }
 .tmr-saved-highlight-rect[data-mode="enquiry"]   { background: color-mix(in srgb, var(--tmr-c-enquiry) var(--tmr-highlight-strength, 20%), transparent); }
+.tmr-saved-highlight-rect[data-mode^="tmr-"]   { background: color-mix(in srgb, var(--tmr-own, #8c8787) var(--tmr-highlight-strength, 20%), transparent); }
 
 /* Active-conversation variant — pinned highlight while a conversation card is
    expanded in the Highlights pane. ~35% fill alpha (vs 20% standard) plus a
@@ -1049,6 +1378,7 @@ body.is-mobile .tmr-root.tmr-kbd-frozen .tmr-spread {
 .tmr-saved-highlight-rect-active[data-mode="examine"]   { background: color-mix(in srgb, var(--tmr-c-examine) 35%, transparent); box-shadow: 0 0 0 1px var(--tmr-c-examine); }
 .tmr-saved-highlight-rect-active[data-mode="emphasise"] { background: color-mix(in srgb, var(--tmr-c-emphasise) 35%, transparent); box-shadow: 0 0 0 1px var(--tmr-c-emphasise); }
 .tmr-saved-highlight-rect-active[data-mode="enquiry"]   { background: color-mix(in srgb, var(--tmr-c-enquiry) 35%, transparent); box-shadow: 0 0 0 1px var(--tmr-c-enquiry); }
+.tmr-saved-highlight-rect-active[data-mode^="tmr-"]   { background: color-mix(in srgb, var(--tmr-own, #8c8787) 35%, transparent); box-shadow: 0 0 0 1px var(--tmr-own, #8c8787); }
 
 .tmr-highlight-overlay {
 	position: absolute;
@@ -1142,7 +1472,7 @@ body.is-mobile .tmr-root.tmr-kbd-frozen .tmr-spread {
 	--tmr-c-explain:      var(--tmr-user-explain, var(--color-yellow, #ac9c5d));
 	--tmr-c-examine:      var(--tmr-user-examine, var(--color-cyan, #6396a2));
 	--tmr-c-emphasise:    var(--tmr-user-emphasise, var(--color-green, #50805c));
-	--tmr-c-enquiry:      var(--tmr-user-enquiry, #8c8787);
+	--tmr-c-enquiry:      var(--tmr-pick-enquiry, var(--tmr-user-enquiry, #8c8787));
 	/* Font tokens default to Obsidian's active fonts in non-3C mode. */
 	--font-primary:  var(--font-interface, sans-serif);
 	--font-secondary: var(--font-text, serif);
@@ -1160,7 +1490,7 @@ body.is-mobile .tmr-root.tmr-kbd-frozen .tmr-spread {
 	--tmr-c-explain:      var(--tmr-user-explain, #ac9c5d);
 	--tmr-c-examine:      var(--tmr-user-examine, #6396a2);
 	--tmr-c-emphasise:    var(--tmr-user-emphasise, #50805c);
-	--tmr-c-enquiry:      var(--tmr-user-enquiry, #8c8787);
+	--tmr-c-enquiry:      var(--tmr-pick-enquiry, var(--tmr-user-enquiry, #8c8787));
 	--font-primary:  "Rosarivo", var(--font-interface, sans-serif);
 	--font-secondary: "Labrada", var(--font-text, serif);
 }
@@ -1196,7 +1526,9 @@ body.is-mobile .tmr-root.tmr-kbd-frozen .tmr-spread {
 
    (0,2,0) beats it. `flex: none` and the min-* pair close the other two doors —
    a flex item shrinking below its width, and `min-height` outranking `height`
-   whatever the importance.
+   whatever the importance. Padding is not here: `.is-tablet button:not(
+   .clickable-icon)` (0,2,1) pads every button 4px 20px, so each plugin button
+   keeps its padding on a container + `button` rule, which wins on source order.
 
    ONLY the box lives here. `display` deliberately stays in the plain-class rule
    below, because the Extend tile is shown and hidden *by* `display` from two
@@ -1211,14 +1543,12 @@ body.is-mobile .tmr-root.tmr-kbd-frozen .tmr-spread {
 	height: 32px;
 	min-width: 0;
 	min-height: 0;
-	padding: 0;
 }
 
 .tmr-gloss-tile {
 	display: flex;
 	align-items: center;
 	justify-content: center;
-	background: transparent !important;
 	border: none;
 	border-radius: 12px;
 	color: var(--muted-foreground, #8c8787);
@@ -1228,24 +1558,27 @@ body.is-mobile .tmr-root.tmr-kbd-frozen .tmr-spread {
 
 /* `flex: none` for the same reason as the ToC footer's icons: the tile is a flex
    container, and on WebKit an inline SVG with no intrinsic size collapses inside
-   one instead of holding its width. That is the best candidate for the iPad's
-   blank coloured tiles — a tile whose icon has been squeezed to zero is exactly
-   a plain square of fill. Not reproducible on desktop Electron, which sizes the
-   icon from its viewBox and never collapses it. */
+   one instead of holding its width. */
 .tmr-gloss-tile .svg-icon {
 	flex: none;
 	width: 20px;
 	height: 20px;
 }
 
+.tmr-gloss-bar button.tmr-gloss-tile {
+	padding: 0;
+	background: transparent;
+}
+
 /* ── 3C mode: filled tiles with contrasting DLS icons (GlossBar/Master/Updated).
    Fills use the theme-aware --tmr-c-* tokens (3C primitives); icon colours are
-   the DLS contrast picks. `!important` beats Obsidian's default <button> bg. ── */
-.tmr-gloss-bar.tmr-3c-mode .tmr-gloss-tile[data-gloss-mode="emphasise"] { background: var(--tmr-c-emphasise) !important; color: #e1dee0; }
-.tmr-gloss-bar.tmr-3c-mode .tmr-gloss-tile[data-gloss-mode="exclaim"]   { background: var(--tmr-c-exclaim) !important;   color: #ac9c5d; }
-.tmr-gloss-bar.tmr-3c-mode .tmr-gloss-tile[data-gloss-mode="explain"]   { background: var(--tmr-c-explain) !important;   color: #605a4d; }
-.tmr-gloss-bar.tmr-3c-mode .tmr-gloss-tile[data-gloss-mode="examine"]   { background: var(--tmr-c-examine) !important;   color: #2e443d; }
-.tmr-gloss-bar.tmr-3c-mode .tmr-gloss-tile[data-gloss-mode="enquiry"]   { background: #353535 !important;                color: #a7a3a5; }
+   the DLS contrast picks. ── */
+.tmr-gloss-bar.tmr-3c-mode button.tmr-gloss-tile[data-gloss-mode="emphasise"] { background: var(--tmr-c-emphasise); color: #e1dee0; }
+.tmr-gloss-bar.tmr-3c-mode button.tmr-gloss-tile[data-gloss-mode="exclaim"]   { background: var(--tmr-c-exclaim);   color: #ac9c5d; }
+.tmr-gloss-bar.tmr-3c-mode button.tmr-gloss-tile[data-gloss-mode="explain"]   { background: var(--tmr-c-explain);   color: #605a4d; }
+.tmr-gloss-bar.tmr-3c-mode button.tmr-gloss-tile[data-gloss-mode="examine"]   { background: var(--tmr-c-examine);   color: #2e443d; }
+.tmr-gloss-bar.tmr-3c-mode button.tmr-gloss-tile[data-gloss-mode="enquiry"]   { background: var(--tmr-pick-enquiry-fill, #353535); color: var(--tmr-pick-enquiry-ink, #a7a3a5); }
+.tmr-gloss-bar.tmr-3c-mode button.tmr-gloss-tile[data-gloss-mode^="tmr-"]   { background: var(--tmr-own-fill, #353535); color: var(--tmr-own-ink, #a7a3a5); }
 .tmr-gloss-bar.tmr-3c-mode .tmr-gloss-tile:hover  { filter: brightness(1.12); transform: translateY(-1px); }
 .tmr-gloss-bar.tmr-3c-mode .tmr-gloss-tile:active { filter: brightness(0.95); transform: translateY(0); }
 
@@ -1259,7 +1592,8 @@ body.is-mobile .tmr-root.tmr-kbd-frozen .tmr-spread {
 .tmr-gloss-bar:not(.tmr-3c-mode) .tmr-gloss-tile[data-gloss-mode="explain"]   { color: var(--tmr-c-explain); }
 .tmr-gloss-bar:not(.tmr-3c-mode) .tmr-gloss-tile[data-gloss-mode="examine"]   { color: var(--tmr-c-examine); }
 .tmr-gloss-bar:not(.tmr-3c-mode) .tmr-gloss-tile[data-gloss-mode="enquiry"]   { color: var(--tmr-c-enquiry); }
-.tmr-gloss-bar:not(.tmr-3c-mode) .tmr-gloss-tile:hover { background: var(--background-modifier-hover, rgba(127, 127, 127, 0.15)) !important; }
+.tmr-gloss-bar:not(.tmr-3c-mode) .tmr-gloss-tile[data-gloss-mode^="tmr-"]   { color: var(--tmr-own, #8c8787); }
+.tmr-gloss-bar:not(.tmr-3c-mode) button.tmr-gloss-tile:hover { background: var(--background-modifier-hover, rgba(127, 127, 127, 0.15)); }
 
 /* ── Docked GlossBar (phone) — Mobile/GlossBarActive ───────────────────────
    On a phone the bar takes Obsidian's navbar slot instead of floating over the
@@ -1352,18 +1686,18 @@ body.is-mobile .tmr-gloss-bar .tmr-gloss-tile:hover {
 /* A tile the host offers but can't fulfil yet — greyed and inert, with its own
    tooltip explaining why (PDF Gloss Phase A does this to the AI tiles, the same
    treatment Enquiry got before the Conversations pane existed). Distinct from
-   Lite mode, which removes those tiles from the bar entirely. The `!important`
-   beats the per-mode fill/colour rules above, which are themselves !important. */
+   Lite mode, which removes those tiles from the bar entirely. The colour
+   selector has to outrank the per-mode icon colours above. */
 .tmr-gloss-tile-disabled,
 .tmr-gloss-bar.tmr-3c-mode .tmr-gloss-tile-disabled,
 .tmr-gloss-bar:not(.tmr-3c-mode) .tmr-gloss-tile-disabled {
-	background: transparent !important;
-	color: var(--text-faint, #6b6b6b) !important;
 	opacity: 0.4;
 	cursor: default;
 }
+.tmr-gloss-bar button.tmr-gloss-tile.tmr-gloss-tile-disabled[data-gloss-mode] {
+	color: var(--text-faint, #6b6b6b);
+}
 .tmr-gloss-bar .tmr-gloss-tile-disabled:hover {
-	background: transparent !important;
 	filter: none;
 	transform: none;
 }
@@ -1452,6 +1786,7 @@ body.is-mobile .tmr-gloss-bar .tmr-gloss-tile:hover {
    `top: auto` is load-bearing too — the shared floater code sets an inline
    `top` for the desktop case, and that inline value would outrank this. */
 .tmr-gloss-input.tmr-gloss-input-docked {
+	box-sizing: border-box;
 	left: 50%;
 	top: auto;
 	bottom: 16px;
@@ -1512,6 +1847,8 @@ body.is-mobile .tmr-gloss-bar .tmr-gloss-tile:hover {
 .tmr-gloss-input[data-gloss-mode="explain"]::before   { background: var(--tmr-c-explain); }
 .tmr-gloss-input[data-gloss-mode="examine"]::before   { background: var(--tmr-c-examine); }
 .tmr-gloss-input[data-gloss-mode="emphasise"]::before { background: var(--tmr-c-emphasise); }
+.tmr-gloss-input[data-gloss-mode="enquiry"]::before   { background: var(--tmr-c-enquiry); }
+.tmr-gloss-input[data-gloss-mode^="tmr-"]::before     { background: var(--tmr-own, #8c8787); }
 
 .tmr-gloss-input .tmr-gloss-input-field {
 	flex: 1;
@@ -1549,21 +1886,23 @@ body.is-mobile .tmr-gloss-bar .tmr-gloss-tile:hover {
 .tmr-gloss-input-submit {
 	width: 28px;
 	height: 28px;
-	padding: 0;
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
-	background: transparent !important;
 	border: none;
 	border-radius: 999px;
 	color: var(--muted-foreground, #8c8787);
 	cursor: pointer;
-	transition: background 150ms ease, color 150ms ease;
+	transition: color 150ms ease;
+}
+
+.tmr-gloss-input button.tmr-gloss-input-submit {
+	padding: 0;
+	background: transparent;
 }
 
 .tmr-gloss-input-submit:hover {
 	color: var(--tx1, inherit);
-	background: rgba(127, 127, 127, 0.12);
 }
 
 .tmr-gloss-input.tmr-3c-mode[data-tmr-theme="light"] .tmr-gloss-input-submit {
@@ -1572,7 +1911,6 @@ body.is-mobile .tmr-gloss-bar .tmr-gloss-tile:hover {
 
 .tmr-gloss-input.tmr-3c-mode[data-tmr-theme="light"] .tmr-gloss-input-submit:hover {
 	color: #3c2e2e;
-	background: rgba(106, 100, 88, 0.10);
 }
 
 .tmr-gloss-input-submit .svg-icon {
@@ -1627,6 +1965,28 @@ body.is-mobile .tmr-gloss-bar .tmr-gloss-tile:hover {
 
 .tmr-global-page {
 	right: 0.75rem;
+}
+
+/* Margins too tight for a counter: both stand above the bar. Back needs that row
+   while it shows. */
+.tmr-footer-tight .tmr-page-info,
+.tmr-footer-tight .tmr-global-page {
+	top: auto;
+	bottom: 100%;
+	transform: none;
+}
+
+.tmr-footer-tight .tmr-page-info {
+	left: var(--tmr-side-pad);
+}
+
+.tmr-footer-tight .tmr-global-page {
+	right: var(--tmr-side-pad);
+}
+
+.tmr-back-showing .tmr-footer-tight .tmr-page-info,
+.tmr-back-showing .tmr-footer-tight .tmr-global-page {
+	display: none;
 }
 
 /* `.tmr-chrome-visible` is the touch stand-in for pointer hover — see the
@@ -1699,24 +2059,27 @@ body.is-mobile .tmr-gloss-bar .tmr-gloss-tile:hover {
 	gap: 3px;
 	height: auto;
 	min-height: 0;
-	appearance: none !important;
-	background: var(--popover) !important;
-	border: 1px solid var(--border) !important;
 	border-radius: 6px;
-	color: var(--foreground) !important;
 	font-family: var(--font-secondary);
 	font-size: 12px;
-	padding: 3px 8px;
 	cursor: pointer;
 	z-index: 5;
 	line-height: 1.3;
 	white-space: nowrap;
-	box-shadow: none !important;
 	transition: border-color 150ms ease, opacity 260ms ease, transform 260ms ease;
 }
 
-.tmr-progress-back:hover {
-	border-color: var(--hover-border) !important;
+.tmr-progress-bar button.tmr-progress-back {
+	padding: 3px 8px;
+	appearance: none;
+	background: var(--popover);
+	border: 1px solid var(--border);
+	color: var(--foreground);
+	box-shadow: none;
+}
+
+.tmr-progress-bar button.tmr-progress-back:hover {
+	border-color: var(--hover-border);
 }
 
 .tmr-progress-back-icon {
@@ -1735,7 +2098,7 @@ body.is-mobile .tmr-gloss-bar .tmr-gloss-tile:hover {
 
 .tmr-progress-back-label {
 	pointer-events: none;
-	color: inherit !important;
+	color: inherit;
 }
 
 /* Return-point marker dot sitting on the progress bar itself. */
@@ -1810,12 +2173,7 @@ body.is-mobile .tmr-gloss-bar .tmr-gloss-tile:hover {
 	z-index: 25;
 	width: var(--tmr-chrome-btn);
 	height: var(--tmr-chrome-btn);
-	border-radius: 0.5625rem !important;
-	background: transparent !important;
-	border: 1px solid transparent !important;
-	box-shadow: none !important;
 	color: var(--foreground);
-	padding: 0 !important;
 	display: flex;
 	align-items: center;
 	justify-content: center;
@@ -1823,6 +2181,14 @@ body.is-mobile .tmr-gloss-bar .tmr-gloss-tile:hover {
 	opacity: 0;
 	transition: opacity 200ms ease, background 150ms ease, color 150ms ease;
 	--icon-size: 1rem;
+}
+
+.tmr-root button:is(.tmr-toc-toggle, .tmr-bookmark-toggle, .tmr-highlights-toggle, .tmr-page-nav) {
+	border-radius: 0.5625rem;
+	background: transparent;
+	border: 1px solid transparent;
+	box-shadow: none;
+	padding: 0;
 }
 
 /* Reader chrome reveal. `.tmr-chrome-visible` is the single mechanism —
@@ -1921,6 +2287,21 @@ body.is-mobile .tmr-gloss-bar .tmr-gloss-tile:hover {
 	right: calc(var(--tmr-chrome-inset) + var(--tmr-chrome-btn) + 0.5rem);
 }
 
+/* A theme has lifted the reader under the macOS window buttons (Minimal's
+   focus mode). Step aside by the width Obsidian reserves for them. */
+.tmr-root.tmr-clear-frame .tmr-toc-toggle {
+	left: calc(var(--frame-left-space, 0px) + var(--tmr-chrome-inset));
+}
+
+.tmr-root.tmr-clear-frame :is(.tmr-search-bar, .tmr-book-search) {
+	left: calc(var(--frame-left-space, 0px) + var(--tmr-chrome-inset) + var(--tmr-chrome-btn) + 0.375rem);
+	max-width: calc(100% - 4rem - var(--frame-left-space, 0px));
+}
+
+.tmr-root.tmr-clear-frame .tmr-toc-header {
+	padding-left: calc(1rem + var(--frame-left-space, 0px));
+}
+
 /* Active — this page carries a bookmark.
  *
  * Split by what the platforms actually share, which is only the glyph colour.
@@ -1933,13 +2314,9 @@ body.is-mobile .tmr-gloss-bar .tmr-gloss-tile:hover {
  * `.tmr-chrome-visible`, so the instant the chrome class dropped the desktop
  * rule took back over and the stroke flashed through the toolbar's fade-out —
  * device-reported. Anything conditioned on a class that animates away will do
- * that; the breakpoint doesn't move.
- *
- * `!important` throughout because the family's resting `background` and
- * `border` carry it — they have to beat Obsidian's own button styling. */
-.tmr-bookmark-toggle.tmr-bookmark-active,
-.tmr-bookmark-toggle.tmr-bookmark-active:hover {
-	color: var(--tmr-c-bookmark) !important;
+ * that; the breakpoint doesn't move. */
+.tmr-root button.tmr-bookmark-toggle.tmr-bookmark-active {
+	color: var(--tmr-c-bookmark);
 }
 
 /* Complement of the phone block's `max-width: 550px`. The two themes are
@@ -1950,16 +2327,14 @@ body.is-mobile .tmr-gloss-bar .tmr-gloss-tile:hover {
    The `:hover` pairs keep the active state legible rather than letting the
    family's neutral hover fill repaint it. */
 @media (min-width: 551px) {
-	.tmr-bookmark-toggle.tmr-bookmark-active,
-	.tmr-bookmark-toggle.tmr-bookmark-active:hover {
-		border-color: var(--tmr-c-bookmark) !important;
+	.tmr-root button.tmr-bookmark-toggle.tmr-bookmark-active {
+		border-color: var(--tmr-c-bookmark);
 	}
 
-	.tmr-root.tmr-3c-mode[data-tmr-theme="light"] .tmr-bookmark-toggle.tmr-bookmark-active,
-	.tmr-root.tmr-3c-mode[data-tmr-theme="light"] .tmr-bookmark-toggle.tmr-bookmark-active:hover {
-		background: var(--tmr-c-bookmark) !important;
-		border-color: transparent !important;
-		color: var(--background) !important;
+	.tmr-root.tmr-3c-mode[data-tmr-theme="light"] button.tmr-bookmark-toggle.tmr-bookmark-active {
+		background: var(--tmr-c-bookmark);
+		border-color: transparent;
+		color: var(--background);
 	}
 }
 
@@ -1967,8 +2342,8 @@ body.is-mobile .tmr-gloss-bar .tmr-gloss-tile:hover {
    rather than a per-button name — the ToC and Highlights panes each used to
    ship their own (`tmr-toc-toggle-hidden`, `tmr-highlights-toggle-hidden`) for
    identical behaviour, set from two different files. */
-.tmr-chrome-btn-hidden {
-	opacity: 0 !important;
+.tmr-root .tmr-chrome-btn-hidden:is(.tmr-toc-toggle, .tmr-bookmark-toggle, .tmr-highlights-toggle) {
+	opacity: 0;
 	pointer-events: none;
 }
 
@@ -1991,15 +2366,18 @@ body.is-mobile .tmr-gloss-bar .tmr-gloss-tile:hover {
 .tmr-bookmark-toggle:hover,
 .tmr-highlights-toggle:hover,
 .tmr-page-nav:hover {
-	background: var(--hover-popover) !important;
 	color: var(--muted-foreground);
+}
+
+.tmr-root button:is(.tmr-toc-toggle, .tmr-bookmark-toggle, .tmr-highlights-toggle, .tmr-page-nav):hover {
+	background: var(--hover-popover);
 }
 
 .tmr-toc-toggle .svg-icon,
 .tmr-bookmark-toggle .svg-icon,
 .tmr-highlights-toggle .svg-icon,
 .tmr-page-nav .svg-icon {
-	color: inherit !important;
+	color: inherit;
 }
 
 /* ── Page-turn chevrons ──────────────────────────────────────────────────── */
@@ -2158,10 +2536,10 @@ body.is-mobile .tmr-gloss-bar .tmr-gloss-tile:hover {
 .tmr-help-foot {
 	margin: 0;
 	font-family: "Labrada", var(--font-text), sans-serif;
-	font-size: 13px;
+	font-size: 14px;
 	font-weight: 500;
 	line-height: 1.4;
-	color: #9a9799;
+	color: #c8c5c8;
 }
 
 /* The sheet should read without scrolling. Obsidian caps modals at 85% of the
@@ -2188,6 +2566,70 @@ body.is-mobile .tmr-gloss-bar .tmr-gloss-tile:hover {
 	.tmr-help-modal:not(.tmr-help-modal-touch) .tmr-help-keycap {
 		padding: 2px 9px;
 	}
+}
+
+.modal.tmr-help-modal-touch {
+	border-radius: 18px;
+}
+
+/* Both popups stay centred at about the height of the page of text, clear of the
+   status bar and the Dynamic Island. */
+.is-phone .modal.tmr-help-modal,
+.is-phone .modal.tmr-capital-modal {
+	max-height: calc(100vh - 2 * (var(--safe-area-inset-top, 0px) + 50px));
+}
+
+/* Obsidian leaves an empty title row here, which would push the title below the close button. */
+.is-phone .modal.tmr-help-modal .modal-header {
+	display: none;
+}
+
+.is-phone .modal.tmr-help-modal .modal-content {
+	padding: 25px 20px 16px;
+	gap: 8px;
+}
+
+.is-phone .tmr-help-header {
+	gap: 12px;
+}
+
+.is-phone .tmr-help-title {
+	padding: 0 44px;
+	font-size: 18px;
+}
+
+.is-phone .tmr-help-intro,
+.is-phone .tmr-help-group,
+.is-phone .tmr-help-desc,
+.is-phone .tmr-help-foot {
+	font-size: 13px;
+}
+
+.is-phone .tmr-help-intro {
+	line-height: 1.35;
+}
+
+.is-phone .tmr-help-row {
+	gap: 12px;
+	padding: 3px 0;
+}
+
+.is-phone .tmr-help-keycol {
+	flex-basis: 98px;
+}
+
+.is-phone .tmr-help-keycap {
+	padding: 4px 6px;
+}
+
+.is-phone .tmr-help-iconcap {
+	width: 26px;
+	height: 26px;
+}
+
+.is-phone .tmr-help-iconcap svg {
+	width: 15px;
+	height: 15px;
 }
 
 .tmr-toc {
@@ -2244,7 +2686,8 @@ body.is-mobile .tmr-gloss-bar .tmr-gloss-tile:hover {
 }
 
 /* While a drag is live, hold the resize cursor everywhere — pointer capture
-   keeps the events flowing but does not pin the cursor on fast movement. */
+   keeps the events flowing but does not pin the cursor on fast movement.
+   !important because it must outrank every element's own cursor, ours or not. */
 body.tmr-pane-resizing,
 body.tmr-pane-resizing * {
 	cursor: ew-resize !important;
@@ -2286,13 +2729,7 @@ body.tmr-pane-resizing .tmr-conv-chatbox {
 .tmr-pane-hdr-btn {
 	width: 2.0625rem;
 	height: 2.0625rem;
-	border-radius: 0.5625rem !important;
-	background: transparent !important;
-	border: 1px solid transparent !important;
-	box-shadow: none !important;
-	color: var(--muted-foreground) !important;
 	cursor: pointer;
-	padding: 0 !important;
 	display: flex;
 	align-items: center;
 	justify-content: center;
@@ -2302,22 +2739,31 @@ body.tmr-pane-resizing .tmr-conv-chatbox {
 	--icon-size: 1rem;
 }
 
-.tmr-pane-hdr-btn .svg-icon {
-	color: inherit !important;
-	opacity: 1 !important;
+:is(.tmr-toc-header, .tmr-highlights-header) button.tmr-pane-hdr-btn {
+	border-radius: 0.5625rem;
+	background: transparent;
+	border: 1px solid transparent;
+	box-shadow: none;
+	color: var(--muted-foreground);
+	padding: 0;
 }
 
-.tmr-pane-hdr-btn:hover {
-	background: var(--hover-popover) !important;
-	color: var(--foreground) !important;
+.tmr-pane-hdr-btn .svg-icon {
+	color: inherit;
+	opacity: 1;
+}
+
+:is(.tmr-toc-header, .tmr-highlights-header) button.tmr-pane-hdr-btn:hover {
+	background: var(--hover-popover);
+	color: var(--foreground);
 }
 
 /* In light contexts the muted resting colour washes out against the pane
    header; use the full foreground so the X / note icons stay legible. Covers
    both 3C light and the user's own light theme (3C off → no data-tmr-theme). */
-.tmr-root[data-tmr-theme="light"] .tmr-pane-hdr-btn,
-body.theme-light .tmr-root:not([data-tmr-theme]) .tmr-pane-hdr-btn {
-	color: var(--foreground) !important;
+.tmr-root[data-tmr-theme="light"] :is(.tmr-toc-header, .tmr-highlights-header) button.tmr-pane-hdr-btn,
+body.theme-light .tmr-root:not([data-tmr-theme]) :is(.tmr-toc-header, .tmr-highlights-header) button.tmr-pane-hdr-btn {
+	color: var(--foreground);
 }
 
 .tmr-toc-list {
@@ -2400,6 +2846,105 @@ body.theme-light .tmr-root:not([data-tmr-theme]) .tmr-pane-hdr-btn {
 	font-weight: normal;
 }
 
+/* ── ToC folding ──────────────────────────────────────────────────────────── */
+
+.tmr-toc-label {
+	flex: 1;
+	min-width: 0;
+}
+
+.tmr-toc-page {
+	flex-shrink: 0;
+	margin-left: 0.75rem;
+	font-family: var(--font-mono);
+	font-size: 10px;
+	font-weight: normal;
+	color: var(--subtle-foreground);
+}
+
+/* Rows without a chevron keep its width clear, so the numbers share one edge. */
+.tmr-toc-list:has(.tmr-toc-fold) .tmr-toc-page:last-child {
+	margin-right: 22px;
+}
+
+.tmr-toc-fold {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	flex-shrink: 0;
+	position: relative;
+	width: 24px;
+	height: 24px;
+	margin: -4px -6px -4px 4px;
+	opacity: 0.6;
+	transition: transform 200ms ease, opacity 150ms ease;
+}
+
+.tmr-toc-fold:hover {
+	opacity: 1;
+}
+
+.tmr-toc-fold .svg-icon {
+	width: 14px;
+	height: 14px;
+}
+
+.tmr-toc-item[aria-expanded="false"] > .tmr-toc-fold {
+	transform: rotate(-90deg);
+}
+
+.tmr-toc-branch {
+	display: grid;
+	grid-template-rows: 1fr;
+	flex-shrink: 0;
+	transition: grid-template-rows 250ms ease;
+}
+
+.tmr-toc-item[aria-expanded="false"] + .tmr-toc-branch {
+	grid-template-rows: 0fr;
+}
+
+.tmr-toc-branch-inner {
+	min-height: 0;
+	overflow: hidden;
+	transition: opacity 200ms ease, visibility 250ms;
+}
+
+.tmr-toc-item[aria-expanded="false"] + .tmr-toc-branch > .tmr-toc-branch-inner {
+	opacity: 0;
+	visibility: hidden;
+}
+
+.tmr-toc-instant .tmr-toc-branch,
+.tmr-toc-instant .tmr-toc-branch-inner,
+.tmr-toc-instant .tmr-toc-fold {
+	transition: none;
+}
+
+/* The negative margin cancels the list's gap when the branch is folded; the
+   empty ::before puts one gap back above the first child when it is open. */
+.tmr-3c-mode .tmr-toc-branch {
+	margin-top: -0.375rem;
+}
+
+.tmr-3c-mode .tmr-toc-branch-inner {
+	display: flex;
+	flex-direction: column;
+	gap: 0.375rem;
+}
+
+.tmr-3c-mode .tmr-toc-branch-inner::before {
+	content: "";
+}
+
+@media (max-width: 550px) {
+	.tmr-toc-fold::after {
+		content: "";
+		position: absolute;
+		inset: -10px;
+	}
+}
+
 /* ── ToC footer (mode / theme toggles) ─────────────────────────────────────── */
 
 .tmr-toc-footer {
@@ -2413,15 +2958,9 @@ body.theme-light .tmr-root:not([data-tmr-theme]) .tmr-pane-hdr-btn {
 .tmr-toc-help-btn,
 .tmr-toc-mode-btn,
 .tmr-toc-theme-btn {
-	appearance: none !important;
-	background: transparent !important;
-	border: 1px solid transparent !important;
 	border-radius: var(--radius-s);
-	box-shadow: none !important;
-	color: var(--foreground) !important;
 	width: 2.625rem;
 	height: 2.625rem;
-	padding: 0;
 	display: flex;
 	align-items: center;
 	justify-content: center;
@@ -2430,24 +2969,31 @@ body.theme-light .tmr-root:not([data-tmr-theme]) .tmr-pane-hdr-btn {
 	flex-shrink: 0;
 }
 
-.tmr-toc-help-btn:hover,
-.tmr-toc-mode-btn:hover,
-.tmr-toc-theme-btn:hover {
-	color: var(--muted-foreground) !important;
-	background: var(--hover-popover) !important;
+.tmr-toc-footer button:is(.tmr-toc-help-btn, .tmr-toc-mode-btn, .tmr-toc-theme-btn) {
+	padding: 0;
+	appearance: none;
+	background: transparent;
+	border: 1px solid transparent;
+	box-shadow: none;
+	color: var(--foreground);
+}
+
+.tmr-toc-footer button:is(.tmr-toc-help-btn, .tmr-toc-mode-btn, .tmr-toc-theme-btn):hover {
+	color: var(--muted-foreground);
+	background: var(--hover-popover);
 }
 
 /* In 3C light mode the "switch to dark" button uses a Prince-500 background on
    hover so it previews the dark theme rather than using the dark hover-popover. */
-.tmr-root.tmr-3c-mode[data-tmr-theme="light"] .tmr-toc-theme-btn:hover {
-	background: var(--sidebar-accent) !important;  /* Prince-500 #979187 */
-	color: var(--background) !important;            /* Empire-500 #f1eff0 */
+.tmr-root.tmr-3c-mode[data-tmr-theme="light"] .tmr-toc-footer button.tmr-toc-theme-btn:hover {
+	background: var(--sidebar-accent);  /* Prince-500 #979187 */
+	color: var(--background);            /* Empire-500 #f1eff0 */
 }
 
-.tmr-toc-mode-btn.tmr-toc-footer-btn-active {
-	color: var(--primary) !important;
-	border-color: var(--primary) !important;
-	background: var(--hover-popover) !important;
+.tmr-toc-footer button.tmr-toc-mode-btn.tmr-toc-footer-btn-active {
+	color: var(--primary);
+	border-color: var(--primary);
+	background: var(--hover-popover);
 }
 
 /* `flex: none` because both buttons are flex containers and an inline SVG is a
@@ -2462,7 +3008,7 @@ body.theme-light .tmr-root:not([data-tmr-theme]) .tmr-pane-hdr-btn {
 	width: 24px;
 	height: 24px;
 	fill: currentColor;
-	color: inherit !important;
+	color: inherit;
 }
 
 .tmr-toc-help-btn .svg-icon,
@@ -2470,7 +3016,7 @@ body.theme-light .tmr-root:not([data-tmr-theme]) .tmr-pane-hdr-btn {
 	flex: none;
 	width: 24px;
 	height: 24px;
-	color: inherit !important;
+	color: inherit;
 }
 
 .tmr-toc-backdrop {
@@ -2602,6 +3148,7 @@ body.theme-light .tmr-root:not([data-tmr-theme]) .tmr-pane-hdr-btn {
 .tmr-annotation-preview[data-gloss-mode="examine"]   { border-left-color: var(--tmr-c-examine); }
 .tmr-annotation-preview[data-gloss-mode="emphasise"] { border-left-color: var(--tmr-c-emphasise); }
 .tmr-annotation-preview[data-gloss-mode="enquiry"]   { border-left-color: var(--tmr-c-enquiry); }
+.tmr-annotation-preview[data-gloss-mode^="tmr-"]   { border-left-color: var(--tmr-own, #8c8787); }
 
 .tmr-annotation-preview-mode {
 	font-family: var(--font-primary);
@@ -2673,8 +3220,12 @@ body.theme-light .tmr-root:not([data-tmr-theme]) .tmr-pane-hdr-btn {
 	--callout-icon: lucide-highlighter;
 }
 .callout[data-callout="enquiry"] {
-	--callout-color: #8c8787;                   /* Shadow / Empire-900W */
-	--callout-icon: lucide-message-circle-more;
+	--callout-color: var(--tmr-pick-enquiry, #8c8787); /* Shadow / Empire-900W */
+	--callout-icon: var(--tmr-pick-enquiry-icon, lucide-message-circle-more);
+}
+.callout[data-callout^="tmr-"] {
+	--callout-color: var(--tmr-own, #8c8787);
+	--callout-icon: lucide-sparkles;
 }
 .callout[data-callout="bookmark"] {
 	--callout-color: #90594e;                   /* HipAnima */
@@ -2710,6 +3261,7 @@ body.theme-light .tmr-root:not([data-tmr-theme]) .tmr-pane-hdr-btn {
 .tmr-gloss-tooltip[data-gloss-mode="examine"]   { color: var(--tmr-c-examine); }
 .tmr-gloss-tooltip[data-gloss-mode="emphasise"] { color: var(--tmr-c-emphasise); }
 .tmr-gloss-tooltip[data-gloss-mode="enquiry"]   { color: var(--tmr-c-enquiry); }
+.tmr-gloss-tooltip[data-gloss-mode^="tmr-"]   { color: var(--tmr-own, #8c8787); }
 
 /* ── Highlights navigation panel (right-side slide-in) ─────────────────────── */
 
@@ -2762,8 +3314,8 @@ body.theme-light .tmr-root:not([data-tmr-theme]) .tmr-pane-hdr-btn {
 	opacity: 1;
 }
 
-.tmr-search-bar.tmr-search-bar-hidden {
-	opacity: 0 !important;
+.tmr-root .tmr-search-bar.tmr-search-bar-hidden {
+	opacity: 0;
 	pointer-events: none;
 }
 
@@ -2792,7 +3344,7 @@ body.theme-light .tmr-root:not([data-tmr-theme]) .tmr-pane-hdr-btn {
 }
 
 .tmr-search-bar .svg-icon {
-	color: inherit !important;
+	color: inherit;
 }
 
 /* Results card (4izeN Dropdown tokens), anchored beneath the bar and
@@ -2826,15 +3378,20 @@ body.theme-light .tmr-root:not([data-tmr-theme]) .tmr-pane-hdr-btn {
 	width: 0;
 	min-width: 0;
 	opacity: 0;
-	background: transparent !important;
-	border: none !important;
-	box-shadow: none !important;
-	height: auto !important;
-	padding: 0 !important;
-	font-family: var(--font-secondary) !important;
-	font-size: 14px !important;
 	color: var(--secondary-foreground);
 	transition: opacity 160ms ease;
+}
+
+/* Tag + container outranks Obsidian's `input[type=text]` rules, :hover and
+   :focus included. */
+.tmr-search-bar input.tmr-book-search-input {
+	background: transparent;
+	border: none;
+	box-shadow: none;
+	height: auto;
+	padding: 0;
+	font-family: var(--font-secondary);
+	font-size: 14px;
 }
 
 .tmr-search-bar-open .tmr-book-search-input {
@@ -2846,38 +3403,40 @@ body.theme-light .tmr-root:not([data-tmr-theme]) .tmr-pane-hdr-btn {
 	color: var(--muted-foreground);
 }
 
-.tmr-book-search-clear {
+/* Tag + container outranks Obsidian's `button` rules (0,2,1 also beats
+   `.is-tablet button:not(.clickable-icon)` by source order). */
+.tmr-search-bar button.tmr-book-search-clear {
 	width: 0;
 	flex-shrink: 0;
-	height: 1.25rem !important;
-	border-radius: 0.375rem !important;
-	background: transparent !important;
-	border: none !important;
-	box-shadow: none !important;
-	padding: 0 !important;
+	height: 1.25rem;
+	border-radius: 0.375rem;
+	background: transparent;
+	border: none;
+	box-shadow: none;
+	padding: 0;
 	display: flex;
 	align-items: center;
 	justify-content: center;
 	cursor: pointer;
-	color: var(--muted-foreground) !important;
+	color: var(--muted-foreground);
 	opacity: 0;
 	overflow: hidden;
 	transition: opacity 160ms ease;
 	--icon-size: 0.8125rem;
 }
 
-.tmr-search-bar-open .tmr-book-search-clear {
+.tmr-search-bar-open button.tmr-book-search-clear {
 	width: 1.25rem;
 	opacity: 1;
 }
 
-.tmr-book-search-clear:hover {
-	color: var(--secondary-foreground) !important;
-	background: var(--hover-popover) !important;
+.tmr-search-bar button.tmr-book-search-clear:hover {
+	color: var(--secondary-foreground);
+	background: var(--hover-popover);
 }
 
 .tmr-book-search-clear .svg-icon {
-	color: inherit !important;
+	color: inherit;
 }
 
 /* Result row — annotation-card layout: chapter eyebrow over a two-line
@@ -2928,12 +3487,14 @@ body.theme-light .tmr-root:not([data-tmr-theme]) .tmr-pane-hdr-btn {
 .tmr-book-search-row[data-gloss-mode="examine"]   { border-left-color: var(--tmr-c-examine); }
 .tmr-book-search-row[data-gloss-mode="emphasise"] { border-left-color: var(--tmr-c-emphasise); }
 .tmr-book-search-row[data-gloss-mode="enquiry"]   { border-left-color: var(--tmr-c-enquiry); }
+.tmr-book-search-row[data-gloss-mode^="tmr-"]   { border-left-color: var(--tmr-own, #8c8787); }
 
 .tmr-book-search-row[data-gloss-mode="exclaim"]   .tmr-book-search-row-icon { color: var(--tmr-c-exclaim-icon); }
 .tmr-book-search-row[data-gloss-mode="explain"]   .tmr-book-search-row-icon { color: var(--tmr-c-explain); }
 .tmr-book-search-row[data-gloss-mode="examine"]   .tmr-book-search-row-icon { color: var(--tmr-c-examine); }
 .tmr-book-search-row[data-gloss-mode="emphasise"] .tmr-book-search-row-icon { color: var(--tmr-c-emphasise); }
 .tmr-book-search-row[data-gloss-mode="enquiry"]   .tmr-book-search-row-icon { color: var(--tmr-c-enquiry); }
+.tmr-book-search-row[data-gloss-mode^="tmr-"]   .tmr-book-search-row-icon { color: var(--tmr-own, #8c8787); }
 
 .tmr-book-search-row-section {
 	font-family: var(--font-primary-alt);
@@ -3295,6 +3856,7 @@ body.is-mobile .tmr-highlights-panel:focus-within {
 .tmr-highlights-item[data-gloss-mode="examine"]   { border-left-color: var(--tmr-c-examine); }
 .tmr-highlights-item[data-gloss-mode="emphasise"] { border-left-color: var(--tmr-c-emphasise); }
 .tmr-highlights-item[data-gloss-mode="enquiry"]   { border-left-color: var(--tmr-c-enquiry); }
+.tmr-highlights-item[data-gloss-mode^="tmr-"]   { border-left-color: var(--tmr-own, #8c8787); }
 .tmr-highlights-item[data-gloss-mode="bookmark"]  { border-left-color: var(--tmr-c-bookmark); }
 
 .tmr-highlights-item[data-gloss-mode="exclaim"]   .tmr-highlights-item-icon { color: var(--tmr-c-exclaim-icon); }
@@ -3302,6 +3864,7 @@ body.is-mobile .tmr-highlights-panel:focus-within {
 .tmr-highlights-item[data-gloss-mode="examine"]   .tmr-highlights-item-icon { color: var(--tmr-c-examine); }
 .tmr-highlights-item[data-gloss-mode="emphasise"] .tmr-highlights-item-icon { color: var(--tmr-c-emphasise); }
 .tmr-highlights-item[data-gloss-mode="enquiry"]   .tmr-highlights-item-icon { color: var(--tmr-c-enquiry); }
+.tmr-highlights-item[data-gloss-mode^="tmr-"]   .tmr-highlights-item-icon { color: var(--tmr-own, #8c8787); }
 .tmr-highlights-item[data-gloss-mode="bookmark"]  .tmr-highlights-item-icon { color: var(--tmr-c-bookmark); }
 
 .tmr-highlights-item-body {
@@ -3394,8 +3957,11 @@ body.is-mobile .tmr-highlights-panel:focus-within {
 	color: var(--muted-foreground);
 	cursor: pointer;
 	opacity: 0;
-	box-shadow: none !important;
 	transition: opacity 150ms ease, color 150ms ease, background 150ms ease;
+}
+
+.tmr-highlights-item button.tmr-highlights-item-delete {
+	box-shadow: none;
 }
 
 .tmr-highlights-item:hover .tmr-highlights-item-delete {
@@ -3403,9 +3969,12 @@ body.is-mobile .tmr-highlights-panel:focus-within {
 }
 
 .tmr-highlights-item-delete:hover {
-	opacity: 1 !important;
 	color: var(--destructive);
 	background: var(--hover-popover);
+}
+
+.tmr-highlights-item .tmr-highlights-item-delete:hover {
+	opacity: 1;
 }
 
 .tmr-highlights-item-delete .svg-icon {
@@ -3520,31 +4089,50 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	font-family: var(--font-secondary);
 	font-size: 0.75rem;
 	font-weight: 500;
-	color: var(--sidebar-accent-foreground) !important;
-	background: transparent !important;
-	border: 1px solid transparent !important;
-	box-shadow: none !important;
-	/* !important: theme `button` radius outranks a bare class and only shows
-	   when the hover background paints the button's own box — the idle tab
-	   and the ::before active pill never revealed it. */
-	border-radius: var(--radius-min) !important;
-	/* Stock buttons carry an explicit height (--input-height, 30px), which
-	   defeats the row's align-items: stretch and leaves the hover box shorter
-	   and off-centre against the ::before active pill (measured 4.5px top /
-	   6px bottom). 100% re-pins it to the row's content box. */
-	height: 100% !important;
-	padding: 0 0.75rem;
 	cursor: pointer;
 	transition: background 150ms ease, color 150ms ease;
 }
 
-.tmr-pane-tab.tmr-pane-tab-active {
-	font-weight: 600;
-	color: var(--foreground) !important;
+.tmr-pane-tabs button.tmr-pane-tab {
+	padding: 0 0.75rem;
+	color: var(--sidebar-accent-foreground);
+	background: transparent;
+	border: 1px solid transparent;
+	box-shadow: none;
+	border-radius: var(--radius-min);
+	/* Stock buttons carry an explicit height (--input-height, 30px), which
+	   defeats the row's align-items: stretch and leaves the hover box shorter
+	   and off-centre against the ::before active pill. 100% re-pins it. */
+	height: 100%;
 }
 
-.tmr-pane-tab:hover:not(.tmr-pane-tab-active) {
-	background: var(--hover-popover) !important;
+.tmr-pane-tab.tmr-pane-tab-active {
+	font-weight: 600;
+}
+
+/* A hidden bold copy of the label holds each tab at its bold width, so the row doesn't shift as weight changes. */
+.tmr-pane-tab,
+.tmr-lib-tab {
+	flex-direction: column;
+}
+
+.tmr-pane-tab::after,
+.tmr-lib-tab::after {
+	content: attr(data-label);
+	font-weight: 600;
+	height: 0;
+	overflow: hidden;
+	visibility: hidden;
+	pointer-events: none;
+	user-select: none;
+}
+
+.tmr-pane-tabs button.tmr-pane-tab.tmr-pane-tab-active {
+	color: var(--foreground);
+}
+
+.tmr-pane-tabs button.tmr-pane-tab:hover:not(.tmr-pane-tab-active) {
+	background: var(--hover-popover);
 }
 
 /* ── Conversations list container (#1f1f1f rounded frame) ─────────────────── */
@@ -3608,22 +4196,25 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	font-family: var(--font-secondary);
 	font-size: 0.6875rem;
 	font-weight: 400;
-	color: var(--muted-foreground) !important;
-	background: var(--surface-inset) !important;
-	border: 1px solid var(--border) !important;
 	border-radius: 0.5625rem;
-	padding: 0.4375rem 0.6875rem;
 	cursor: pointer;
 	transition: color 120ms ease, border-color 120ms ease;
-	box-shadow: none !important;
 }
 
-.tmr-conv-sort-btn:hover:not(.tmr-conv-sort-btn-active) {
-	color: var(--secondary-foreground) !important;
+.tmr-conv-filter-options button.tmr-conv-sort-btn {
+	padding: 0.4375rem 0.6875rem;
+	color: var(--muted-foreground);
+	background: var(--surface-inset);
+	border: 1px solid var(--border);
+	box-shadow: none;
+}
+
+.tmr-conv-filter-options button.tmr-conv-sort-btn:hover:not(.tmr-conv-sort-btn-active),
+.tmr-conv-filter-options button.tmr-conv-sort-btn.tmr-conv-sort-btn-active {
+	color: var(--secondary-foreground);
 }
 
 .tmr-conv-sort-btn.tmr-conv-sort-btn-active {
-	color: var(--secondary-foreground) !important;
 	font-weight: 600;
 }
 
@@ -3633,17 +4224,20 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	margin-left: auto;
 	width: 2.0625rem;
 	height: 2.0625rem;
-	padding: 0 !important;
 	display: flex;
 	align-items: center;
 	justify-content: center;
-	background: var(--surface-inset) !important;
-	border: 1px solid var(--border) !important;
 	border-radius: 0.5625rem;
-	color: var(--muted-foreground) !important;
 	cursor: pointer;
 	transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
-	box-shadow: none !important;
+}
+
+.tmr-conv-filter-row button.tmr-conv-filter-btn {
+	padding: 0;
+	background: var(--surface-inset);
+	border: 1px solid var(--border);
+	color: var(--muted-foreground);
+	box-shadow: none;
 }
 
 .tmr-conv-filter-btn .svg-icon {
@@ -3651,14 +4245,14 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	height: 1rem;
 }
 
-.tmr-conv-filter-btn.tmr-conv-filter-btn-active {
-	background: var(--hover-popover) !important;
-	border-color: var(--hover-border) !important;
-	color: var(--primary) !important;
+.tmr-conv-filter-row button.tmr-conv-filter-btn.tmr-conv-filter-btn-active {
+	background: var(--hover-popover);
+	border-color: var(--hover-border);
+	color: var(--primary);
 }
 
-.tmr-conv-filter-btn:hover:not(.tmr-conv-filter-btn-active) {
-	color: var(--secondary-foreground) !important;
+.tmr-conv-filter-row button.tmr-conv-filter-btn:hover:not(.tmr-conv-filter-btn-active) {
+	color: var(--secondary-foreground);
 }
 
 /* ── Conversation card ───────────────────────────────────────────────────── */
@@ -3703,13 +4297,15 @@ body.is-mobile .tmr-highlights-item-delete::after {
 }
 .tmr-conv-card[data-gloss-mode="explain"] { --tmr-conv-grad: var(--tmr-c-explain); }
 .tmr-conv-card[data-gloss-mode="examine"] { --tmr-conv-grad: var(--tmr-c-examine); }
-.tmr-conv-card[data-gloss-mode="enquiry"] { --tmr-conv-grad: #a7a3a5; }
+.tmr-conv-card[data-gloss-mode="enquiry"] { --tmr-conv-grad: var(--tmr-pick-enquiry, #a7a3a5); }
+.tmr-conv-card[data-gloss-mode^="tmr-"] { --tmr-conv-grad: var(--tmr-own, #a7a3a5); }
 
 /* Per-mode stroke — Update2 translucent border tokens */
 .tmr-conv-card[data-gloss-mode="exclaim"] .tmr-conv-card-row { border-color: var(--tmr-border-exclaim); }
 .tmr-conv-card[data-gloss-mode="explain"] .tmr-conv-card-row { border-color: var(--tmr-border-explain); }
 .tmr-conv-card[data-gloss-mode="examine"] .tmr-conv-card-row { border-color: var(--tmr-border-examine); }
 .tmr-conv-card[data-gloss-mode="enquiry"] .tmr-conv-card-row { border-color: var(--tmr-border-enquiry); }
+.tmr-conv-card[data-gloss-mode^="tmr-"] .tmr-conv-card-row { border-color: color-mix(in srgb, var(--tmr-own, #a7a3a5) 40%, transparent); }
 
 .tmr-conv-card-body {
 	flex: 1 1 auto;
@@ -3766,7 +4362,8 @@ body.is-mobile .tmr-highlights-item-delete::after {
 .tmr-conv-card[data-gloss-mode="exclaim"] .tmr-conv-card-chevron { color: var(--tmr-c-exclaim-icon); }
 .tmr-conv-card[data-gloss-mode="explain"] .tmr-conv-card-chevron { color: var(--tmr-c-explain); }
 .tmr-conv-card[data-gloss-mode="examine"] .tmr-conv-card-chevron { color: var(--tmr-c-examine); }
-.tmr-conv-card[data-gloss-mode="enquiry"] .tmr-conv-card-chevron { color: #a7a3a5; }
+.tmr-conv-card[data-gloss-mode="enquiry"] .tmr-conv-card-chevron { color: var(--tmr-pick-enquiry, #a7a3a5); }
+.tmr-conv-card[data-gloss-mode^="tmr-"] .tmr-conv-card-chevron { color: var(--tmr-own, #a7a3a5); }
 
 .tmr-conv-card-chevron .svg-icon {
 	width: 0.8125rem;
@@ -3834,29 +4431,32 @@ body.is-mobile .tmr-highlights-item-delete::after {
 .tmr-conv-screen[data-gloss-mode="exclaim"] { --tmr-conv-grad: var(--tmr-c-exclaim); }
 .tmr-conv-screen[data-gloss-mode="explain"] { --tmr-conv-grad: var(--tmr-c-explain); }
 .tmr-conv-screen[data-gloss-mode="examine"] { --tmr-conv-grad: var(--tmr-c-examine); }
-.tmr-conv-screen[data-gloss-mode="enquiry"] { --tmr-conv-grad: #a7a3a5; }
+.tmr-conv-screen[data-gloss-mode="enquiry"] { --tmr-conv-grad: var(--tmr-pick-enquiry, #a7a3a5); }
+.tmr-conv-screen[data-gloss-mode^="tmr-"] { --tmr-conv-grad: var(--tmr-own, #a7a3a5); }
 
 /* Back button — 33×33 tertiary icon button, mode-coloured chevron.
    Floats over the log (like the chat box) so scrolled bubbles pass beneath
    it instead of clipping at its row. */
-.tmr-conv-back {
+/* Tag + container outranks Obsidian's `button` rules; every `.tmr-conv-back`
+   selector carries both so their order among themselves is unchanged. */
+.tmr-conv-screen button.tmr-conv-back {
 	position: absolute;
 	top: 0.375rem;
 	left: 0.375rem;
 	z-index: 2;
 	width: 2.0625rem;
 	height: 2.0625rem;
-	padding: 0 !important;
+	padding: 0;
 	display: flex;
 	align-items: center;
 	justify-content: center;
-	background: var(--popover) !important;
-	border: 1px solid var(--border) !important;
+	background: var(--popover);
+	border: 1px solid var(--border);
 	border-radius: 0.75rem;
 	color: var(--muted-foreground);
 	cursor: pointer;
 	transition: border-color 120ms ease, background 120ms ease;
-	box-shadow: none !important;
+	box-shadow: none;
 }
 
 .tmr-conv-back .svg-icon {
@@ -3868,17 +4468,18 @@ body.is-mobile .tmr-highlights-item-delete::after {
 .tmr-conv-screen[data-gloss-mode="exclaim"] .tmr-conv-back { color: var(--tmr-c-exclaim-icon); }
 .tmr-conv-screen[data-gloss-mode="explain"] .tmr-conv-back { color: var(--tmr-c-explain); }
 .tmr-conv-screen[data-gloss-mode="examine"] .tmr-conv-back { color: var(--tmr-c-examine); }
-.tmr-conv-screen[data-gloss-mode="enquiry"] .tmr-conv-back { color: #a7a3a5; }
+.tmr-conv-screen[data-gloss-mode="enquiry"] .tmr-conv-back { color: var(--tmr-pick-enquiry, #a7a3a5); }
+.tmr-conv-screen[data-gloss-mode^="tmr-"] .tmr-conv-back { color: var(--tmr-own, #a7a3a5); }
 
 /* Hover: Icon Button/Tertiary heuristics — the accent replaces the border
    (DLS uses --primary; here the accent is the conversation's mode colour,
-   matching the chevron). !important because the idle border shorthand
-   carries it. */
-.tmr-conv-back:hover { background: var(--hover-popover) !important; }
-.tmr-conv-screen[data-gloss-mode="exclaim"] .tmr-conv-back:hover { border-color: var(--tmr-c-exclaim-icon) !important; }
-.tmr-conv-screen[data-gloss-mode="explain"] .tmr-conv-back:hover { border-color: var(--tmr-c-explain) !important; }
-.tmr-conv-screen[data-gloss-mode="examine"] .tmr-conv-back:hover { border-color: var(--tmr-c-examine) !important; }
-.tmr-conv-screen[data-gloss-mode="enquiry"] .tmr-conv-back:hover { border-color: #a7a3a5 !important; }
+   matching the chevron). */
+.tmr-conv-screen button.tmr-conv-back:hover { background: var(--hover-popover); }
+.tmr-conv-screen[data-gloss-mode="exclaim"] button.tmr-conv-back:hover { border-color: var(--tmr-c-exclaim-icon); }
+.tmr-conv-screen[data-gloss-mode="explain"] button.tmr-conv-back:hover { border-color: var(--tmr-c-explain); }
+.tmr-conv-screen[data-gloss-mode="examine"] button.tmr-conv-back:hover { border-color: var(--tmr-c-examine); }
+.tmr-conv-screen[data-gloss-mode="enquiry"] button.tmr-conv-back:hover { border-color: var(--tmr-pick-enquiry, #a7a3a5); }
+.tmr-conv-screen[data-gloss-mode^="tmr-"] button.tmr-conv-back:hover { border-color: var(--tmr-own, #a7a3a5); }
 
 /* ── Open conversation surface ───────────────────────────────────────────── */
 
@@ -4077,11 +4678,10 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	font-style: italic;
 }
 
-.tmr-conv-turn-ai-bubble .tmr-turn-queued-run {
+.tmr-conv-turn-ai-bubble .tmr-turn-action {
 	display: block;
 	height: auto;
 	margin-top: 0.4rem;
-	padding: 0;
 	border: none;
 	background: transparent;
 	box-shadow: none;
@@ -4091,7 +4691,11 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	cursor: pointer;
 }
 
-.tmr-conv-turn-ai-bubble .tmr-turn-queued-run:hover {
+.tmr-conv-turn-ai-bubble button.tmr-turn-action {
+	padding: 0;
+}
+
+.tmr-conv-turn-ai-bubble .tmr-turn-action:hover {
 	text-decoration: underline;
 }
 
@@ -4131,18 +4735,19 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	gap: 0.5rem;
 }
 
-.tmr-conv-textarea {
+/* Tag + container outranks Obsidian's `textarea` :hover/:focus rules. */
+.tmr-conv-chatbox textarea.tmr-conv-textarea {
 	flex: 1 1 auto;
 	resize: none;
-	background: transparent !important;
-	border: none !important;
-	box-shadow: none !important;
+	background: transparent;
+	border: none;
+	box-shadow: none;
 	outline: none;
 	/* `overflow-y: auto` below makes this a scroll container, which clips to the
 	   rounded border box — and with `padding: 0` the text sits flush in the
 	   corners, so Obsidian's mobile `--input-radius` bit the first character off
 	   the top and bottom lines. Nothing here is painted, so no radius is wanted. */
-	border-radius: 0 !important;
+	border-radius: 0;
 	font-family: var(--font-secondary);
 	font-size: 0.8rem;
 	font-style: italic;
@@ -4164,40 +4769,39 @@ body.is-mobile .tmr-highlights-item-delete::after {
 /* Send button — 25×25 bordered tile (Update2, DLS `uUc0a`).
    Chat-box chrome hierarchy (Rohan, 2026-07-11): idle = muted-foreground;
    hover/active state = secondary-foreground; an already-active item (send
-   with content) brightens to foreground on hover. `!important` on colours
-   because theme `button` rules outrank a bare class selector — same reason
-   the filter/sort buttons carry it. */
-.tmr-conv-send {
+   with content) brightens to foreground on hover. Tag + container on every
+   selector outranks Obsidian's `button` rules. */
+.tmr-conv-chatbox button.tmr-conv-send {
 	flex-shrink: 0;
 	width: 1.5625rem;
 	height: 1.5625rem;
-	border-radius: 0.375rem !important;
-	background: var(--sidebar) !important;
-	border: 1px solid var(--sidebar-border) !important;
-	box-shadow: none !important;
+	border-radius: 0.375rem;
+	background: var(--sidebar);
+	border: 1px solid var(--sidebar-border);
+	box-shadow: none;
 	cursor: pointer;
 	display: flex;
 	align-items: center;
 	justify-content: center;
-	padding: 0 !important;
-	color: var(--muted-foreground) !important;
+	padding: 0;
+	color: var(--muted-foreground);
 	transition: background 150ms ease, color 150ms ease;
 	--icon-size: 0.875rem;
 }
 
-.tmr-conv-send:disabled {
+.tmr-conv-chatbox button.tmr-conv-send:disabled {
 	opacity: 0.3;
 	cursor: default;
 }
 
 /* Content present = active item */
-.tmr-conv-send:not(:disabled) {
-	color: var(--secondary-foreground) !important;
+.tmr-conv-chatbox button.tmr-conv-send:not(:disabled) {
+	color: var(--secondary-foreground);
 }
 
-.tmr-conv-send:not(:disabled):hover {
-	background: var(--hover-popover) !important;
-	color: var(--foreground) !important;
+.tmr-conv-chatbox button.tmr-conv-send:not(:disabled):hover {
+	background: var(--hover-popover);
+	color: var(--foreground);
 }
 
 .tmr-conv-chatbox-bottom {
@@ -4237,17 +4841,17 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	white-space: nowrap;
 }
 
-/* Settings button — Ghost small. !important on colour: see send button. */
-.tmr-conv-settings-btn {
+/* Settings button — Ghost small. Selectors: see send button. */
+.tmr-conv-chatbox button.tmr-conv-settings-btn {
 	width: 2.0625rem;
 	height: 2.0625rem;
-	border-radius: 0.5625rem !important;
-	background: transparent !important;
-	border: 1px solid transparent !important;
-	box-shadow: none !important;
-	color: var(--muted-foreground) !important;
+	border-radius: 0.5625rem;
+	background: transparent;
+	border: 1px solid transparent;
+	box-shadow: none;
+	color: var(--muted-foreground);
 	cursor: pointer;
-	padding: 0 !important;
+	padding: 0;
 	display: flex;
 	align-items: center;
 	justify-content: center;
@@ -4255,9 +4859,9 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	--icon-size: 0.875rem;
 }
 
-.tmr-conv-settings-btn:hover {
-	background: var(--hover-popover) !important;
-	color: var(--secondary-foreground) !important;
+.tmr-conv-chatbox button.tmr-conv-settings-btn:hover {
+	background: var(--hover-popover);
+	color: var(--secondary-foreground);
 }
 
 .tmr-conv-settings-btn .svg-icon {
@@ -4300,6 +4904,14 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	justify-content: flex-start;
 }
 
+.tmr-settings-capital-row {
+	flex-wrap: wrap;
+}
+
+.tmr-settings-capital-row .tmr-capital-picker {
+	flex-basis: 100%;
+}
+
 /* Reads the same variables the reader does, set inline by styleSample(). */
 .tmr-settings-sample {
 	font-family: var(--tmr-body-font);
@@ -4330,11 +4942,14 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	flex-direction: column;
 	align-items: center;
 	gap: 0.35rem;
-	padding: 0.85rem 0.5rem;
 	height: auto;
 	box-shadow: none;
 	color: var(--text-muted);
 	transition: color 120ms ease, background 120ms ease;
+}
+
+.tmr-settings-footer button.tmr-settings-footer-btn {
+	padding: 0.85rem 0.5rem;
 }
 
 .tmr-settings-footer-btn:hover {
@@ -4373,6 +4988,62 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	font-family: var(--font-monospace);
 	font-size: 0.8125rem;
 	line-height: 1.5;
+}
+
+/* ── Settings: Glossbar ────────────────────────────────────────────────── */
+.tmr-glossbar-colour-row .setting-item-info {
+	flex-shrink: 1000;
+	min-width: 10rem;
+}
+
+.tmr-glossbar-colour-row .setting-item-control {
+	min-width: 0;
+}
+
+.tmr-glossbar-swatches {
+	display: flex;
+	min-width: 0;
+	gap: var(--size-4-2);
+}
+
+/* Obsidian widens every settings button to its whole row on phones and in narrow
+   windows, at (0,4,1); the long selector outranks that. */
+.setting-item .setting-item-control .tmr-glossbar-swatches button.tmr-glossbar-swatch:not(.clickable-icon) {
+	box-sizing: border-box;
+	flex: 0 1 auto;
+	width: 32px;
+	height: auto;
+	aspect-ratio: 1;
+	min-width: 0;
+	min-height: 0;
+	padding: 0;
+	border: none;
+	border-radius: 12px;
+	box-shadow: none;
+}
+
+.tmr-glossbar-swatches button.tmr-glossbar-swatch .svg-icon {
+	flex: none;
+	width: 18px;
+	height: 18px;
+}
+
+.setting-item .setting-item-control .tmr-glossbar-swatches button.tmr-glossbar-swatch.is-selected {
+	box-shadow: 0 0 0 2px var(--background-primary), 0 0 0 4px var(--interactive-accent);
+}
+
+body.is-mobile .setting-item .setting-item-control .tmr-glossbar-swatches button.tmr-glossbar-swatch:not(.clickable-icon) {
+	width: 40px;
+}
+
+.tmr-glossbar-icon-row {
+	display: flex;
+	align-items: center;
+	gap: var(--size-4-3);
+}
+
+.tmr-glossbar-icon-row .svg-icon {
+	flex: none;
 }
 
 /* ── Settings: Apple Books import ──────────────────────────────────────── */
@@ -4456,15 +5127,6 @@ body.is-mobile .tmr-highlights-item-delete::after {
 
 .tmr-settings-import-ok { color: var(--color-green); }
 .tmr-settings-import-err { color: var(--color-red); }
-
-/* Live value beside the reader text-size slider. Fixed width so the slider
-   doesn't shift as the number goes 9 → 10 while dragging. */
-.tmr-setting-slider-value {
-	min-width: 2.5ch;
-	text-align: right;
-	color: var(--text-muted);
-	font-variant-numeric: tabular-nums;
-}
 
 
 /* ── Library View ─────────────────────────────────────────────────────────────
@@ -4569,11 +5231,8 @@ body.is-mobile .tmr-highlights-item-delete::after {
 }
 
 .tmr-lib-empty-import {
-	padding: 8px 18px !important;
-	border: 1px solid var(--border) !important;
-	border-radius: var(--radius-pill) !important;
-	background: var(--card) !important;
-	box-shadow: none !important;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-pill);
 	color: var(--foreground);
 	font-family: var(--font-mono);
 	font-size: 12px;
@@ -4581,8 +5240,14 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	transition: border-color 150ms ease, color 150ms ease;
 }
 
+.tmr-library button.tmr-lib-empty-import {
+	padding: 8px 18px;
+	background: var(--card);
+	box-shadow: none;
+}
+
 .tmr-lib-empty-import:hover {
-	border-color: var(--hover-border) !important;
+	border-color: var(--hover-border);
 	color: var(--primary);
 }
 
@@ -4600,8 +5265,9 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	flex-direction: column;
 	justify-content: space-between;
 	gap: 14px;
+	--tmr-lib-card-pad: 24px;
 	min-height: 168px;
-	padding: 24px;
+	padding: var(--tmr-lib-card-pad);
 	border: 1px solid var(--border);
 	border-radius: var(--radius-min);
 	background: var(--card);
@@ -4627,18 +5293,19 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	justify-content: center;
 	width: 26px;
 	height: 26px;
-	padding: 0 !important;
-	border: 1px solid transparent !important;
-	border-radius: 0.5rem !important;
-	background: transparent !important;
-	box-shadow: none !important;
-	/* !important: an Obsidian/theme `button` rule in the view outranks this
-	 * single-class selector and would otherwise brighten the colour. */
-	color: var(--muted-foreground) !important;
+	border: 1px solid transparent;
+	border-radius: 0.5rem;
 	cursor: pointer;
 	opacity: 0;
 	transition: opacity 150ms ease, color 150ms ease, background 150ms ease;
 	--icon-size: 15px;
+}
+
+.tmr-library button.tmr-lib-card-menu {
+	padding: 0;
+	background: transparent;
+	box-shadow: none;
+	color: var(--muted-foreground);
 }
 
 .tmr-lib-card:hover .tmr-lib-card-menu,
@@ -4646,15 +5313,16 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	opacity: 1;
 }
 
-.tmr-lib-card-menu:hover {
-	color: var(--foreground) !important;
-	background: var(--hover-popover) !important;
+
+.tmr-library button.tmr-lib-card-menu:hover {
+	color: var(--foreground);
+	background: var(--hover-popover);
 }
 
 .tmr-lib-card-menu .svg-icon {
 	width: 15px;
 	height: 15px;
-	color: inherit !important;
+	color: inherit;
 }
 
 .tmr-lib-card-head {
@@ -4669,10 +5337,10 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	font-family: var(--font-primary-alt);
 	font-size: 20px;
 	font-weight: 700;
-	/* Rosarivo descends 0.4em: below 1.3 the clamp's overflow clip cuts the last
-	   line's descenders, and the padding sits the clip between line 2 and line 3. */
+	/* Rosarivo descends 0.4em: below 1.3 the clamp's overflow clip cuts the last line's
+	   descenders. At 1.3 they end ~0.03em below the next line's tallest glyph tops, so clip there. */
 	line-height: 1.3;
-	padding-bottom: 0.05em;
+	padding-bottom: 0.025em;
 	color: var(--foreground);
 	transition: color 150ms ease;
 	/* `anywhere`, not `break-word`: it also feeds the grid's min-content sizing,
@@ -4765,6 +5433,274 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	height: 12px;
 }
 
+/* Book cards: cover and title, cover, or title alone (`data-tmr-cards`). */
+.tmr-lib-card-cover {
+	display: none;
+}
+
+[data-tmr-cards="both"] .tmr-lib-card,
+[data-tmr-cards="cover"] .tmr-lib-card-cover {
+	display: grid;
+}
+
+/* The cover bleeds to the card's top, left and bottom edges; 111px is 2:3 of the 168px card's inner height. */
+@property --tmr-card-tint {
+	syntax: "<percentage>";
+	inherits: false;
+	initial-value: 54%;
+}
+
+@property --tmr-card-base {
+	syntax: "<color>";
+	inherits: false;
+	initial-value: transparent;
+}
+
+/* `--tmr-card-accent` is sampled from the cover; the tint starts at the cover's edge. */
+[data-tmr-cards="both"] .tmr-lib-card {
+	--tmr-lib-card-pad: 15px;
+	--tmr-card-tint: 54%;
+	--tmr-card-base: var(--card);
+	isolation: isolate;
+	grid-template-columns: 111px minmax(0, 1fr);
+	grid-template-rows: auto 1fr auto;
+	column-gap: 18px;
+	row-gap: 0;
+	min-height: 168px;
+	padding-left: 0;
+	padding-right: 18px;
+	overflow: hidden;
+	background:
+		linear-gradient(to right, color-mix(in srgb, var(--tmr-card-accent, transparent) var(--tmr-card-tint), transparent) 111px, transparent),
+		var(--tmr-card-base);
+	background-blend-mode: overlay, normal;
+	transition: border-color 150ms ease, --tmr-card-tint 150ms ease, --tmr-card-base 150ms ease;
+}
+
+[data-tmr-cards="both"] .tmr-lib-card:hover,
+[data-tmr-cards="both"] .tmr-lib-card:focus-visible {
+	--tmr-card-tint: 60%;
+}
+
+:is([data-tmr-cards="both"], [data-tmr-cards="cover"]) .tmr-lib-card:is(:hover, :focus-visible) {
+	border-color: transparent;
+	outline: 1px solid color-mix(in srgb, var(--tmr-card-accent, var(--hover-border)) 60%, transparent);
+}
+
+/* The 3C card surface and foreground shades, fixed: the colour-dodge title only lands right over a 3C-lightness card. */
+[data-tmr-cards="both"] .tmr-lib-card:not(.tmr-lib-card-has-plate):is(:hover, :focus-visible) {
+	--tmr-card-base: #222222;
+}
+
+body.theme-light [data-tmr-cards="both"] .tmr-lib-card:not(.tmr-lib-card-has-plate):is(:hover, :focus-visible) {
+	--tmr-card-base: #e1dee0;
+}
+
+[data-tmr-cards="both"] .tmr-lib-card:not(.tmr-lib-card-has-plate):is(:hover, :focus-visible) .tmr-lib-card-title {
+	color: #c8c5c8;
+	mix-blend-mode: color-dodge;
+}
+
+body.theme-light [data-tmr-cards="both"] .tmr-lib-card:not(.tmr-lib-card-has-plate):is(:hover, :focus-visible) .tmr-lib-card-title {
+	color: #6a6458;
+}
+
+[data-tmr-cards="both"] .tmr-lib-card-head {
+	padding-right: 0;
+}
+
+[data-tmr-cards="both"] .tmr-lib-card-title {
+	-webkit-line-clamp: 3;
+	line-clamp: 3;
+}
+
+:is([data-tmr-cards="both"], [data-tmr-cards="cover"]) .tmr-lib-card-menu {
+	top: 7px;
+	right: auto;
+	left: 6px;
+	width: 24px;
+	height: 24px;
+	border-radius: 6px;
+}
+
+:is([data-tmr-cards="both"], [data-tmr-cards="cover"]) button.tmr-lib-card-menu {
+	background: color-mix(in srgb, var(--card) 72%, transparent);
+	color: rgb(255 255 255 / 70%);
+}
+
+
+:is([data-tmr-cards="both"], [data-tmr-cards="cover"]) button.tmr-lib-card-menu:hover {
+	background: var(--card);
+	color: rgb(255 255 255 / 90%);
+}
+
+[data-tmr-cards="cover"] .tmr-lib-card-menu {
+	top: 9px;
+	left: 9px;
+}
+
+:is([data-tmr-cards="both"], [data-tmr-cards="cover"]) .tmr-lib-card-foot {
+	gap: 6px;
+}
+
+:is([data-tmr-cards="both"], [data-tmr-cards="cover"]) .tmr-lib-card-stats {
+	order: -1;
+}
+
+[data-tmr-cards="both"] .tmr-lib-card-cover {
+	display: grid;
+	grid-column: 1;
+	grid-row: 1 / -1;
+	align-self: stretch;
+	margin-block: calc(-1 * var(--tmr-lib-card-pad));
+	box-shadow: none;
+	border-right: 1px solid var(--border);
+}
+
+[data-tmr-cards="both"] .tmr-lib-card-head {
+	grid-column: 2;
+	grid-row: 1;
+}
+
+[data-tmr-cards="both"] .tmr-lib-card-foot {
+	grid-column: 2;
+	grid-row: 3;
+	padding-top: 14px;
+}
+
+.tmr-lib-card-cover {
+	box-sizing: border-box;
+	overflow: hidden;
+	background: var(--secondary);
+	box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.tmr-lib-card-cover img {
+	display: block;
+	width: 100%;
+	height: 100%;
+	object-fit: cover;
+}
+
+.tmr-lib-card-plate {
+	align-content: space-between;
+	padding: 9px 6px;
+	text-align: center;
+	color: var(--muted-foreground);
+}
+
+.tmr-lib-card-plate-title {
+	font-family: var(--font-primary-alt);
+	font-size: 11px;
+	font-weight: 700;
+	line-height: 1.25;
+	color: var(--foreground);
+	overflow-wrap: anywhere;
+	overflow: hidden;
+	display: -webkit-box;
+	-webkit-line-clamp: 5;
+	line-clamp: 5;
+	-webkit-box-orient: vertical;
+}
+
+[data-tmr-cards="both"] .tmr-lib-card-has-plate .tmr-lib-card-stats .tmr-lib-card-format,
+[data-tmr-cards="cover"] .tmr-lib-card-has-plate .tmr-lib-card-stats .tmr-lib-card-format {
+	display: none;
+}
+
+.tmr-lib-card-plate-author {
+	font-family: var(--font-secondary);
+	font-style: italic;
+	font-size: 9px;
+	line-height: 1.3;
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+}
+
+/* Cover alone: the cover is the card, and the title stays for screen readers. */
+[data-tmr-cards="cover"] .tmr-lib-grid {
+	grid-template-columns: repeat(auto-fill, minmax(225px, 1fr));
+}
+
+@media (max-width: 550px) {
+	[data-tmr-cards="cover"] .tmr-lib-grid {
+		grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+	}
+}
+
+[data-tmr-cards="cover"] .tmr-lib-card {
+	justify-content: flex-start;
+	gap: 0;
+	min-height: 0;
+	padding: 0;
+	overflow: hidden;
+}
+
+[data-tmr-cards="cover"] .tmr-lib-card-cover {
+	aspect-ratio: 2 / 3;
+	box-shadow: none;
+	border-bottom: 1px solid var(--border);
+}
+
+[data-tmr-cards="cover"] .tmr-lib-card-plate {
+	padding: 24px 15px;
+}
+
+[data-tmr-cards="cover"] .tmr-lib-card-plate-title {
+	font-size: 17px;
+	-webkit-line-clamp: 6;
+	line-clamp: 6;
+}
+
+[data-tmr-cards="cover"] .tmr-lib-card-plate-author {
+	font-size: 12px;
+	white-space: normal;
+}
+
+[data-tmr-cards="cover"] .tmr-lib-card-head {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+	white-space: nowrap;
+}
+
+[data-tmr-cards="cover"] .tmr-lib-card-foot {
+	--tmr-card-tint: 54%;
+	padding: 15px 18px;
+	background:
+		linear-gradient(to bottom, color-mix(in srgb, var(--tmr-card-accent, transparent) var(--tmr-card-tint), transparent), transparent),
+		var(--card);
+	background-blend-mode: overlay, normal;
+	transition: --tmr-card-tint 150ms ease;
+}
+
+[data-tmr-cards="cover"] .tmr-lib-card:is(:hover, :focus-visible) .tmr-lib-card-foot {
+	--tmr-card-tint: 60%;
+}
+
+:is([data-tmr-cards="both"], [data-tmr-cards="cover"]) :is(.tmr-lib-card-pct, .tmr-lib-card-format, .tmr-lib-card-marks) {
+	font-size: 12px;
+}
+
+:is([data-tmr-cards="both"], [data-tmr-cards="cover"]) .tmr-lib-card-marks-icon svg {
+	width: 15px;
+	height: 15px;
+}
+
+[data-tmr-cards="cover"] .tmr-lib-card-menu {
+	width: 30px;
+	height: 30px;
+	--icon-size: 18px;
+}
+
+[data-tmr-cards="cover"] .tmr-lib-card-menu .svg-icon {
+	width: 18px;
+	height: 18px;
+}
+
 /* Edit-details modal note (native Obsidian modal — uses theme vars). */
 .tmr-lib-edit-note {
 	margin: 0 0 12px;
@@ -4821,12 +5757,11 @@ body.is-mobile .tmr-highlights-item-delete::after {
 .tmr-lib-tab {
 	position: relative;
 	z-index: 1;
-	padding: 6px 12px !important;
-	border: none !important;
-	border-radius: 6px !important;
-	background: transparent !important;
-	box-shadow: none !important;
-	color: var(--sidebar-accent-foreground) !important;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	border: none;
+	border-radius: 6px;
 	font-family: var(--font-secondary);
 	font-size: 14px;
 	font-weight: 500;
@@ -4835,13 +5770,24 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	transition: color 150ms ease, background 150ms ease;
 }
 
-.tmr-lib-tab:hover:not(.tmr-lib-tab-active) {
-	background: var(--hover-popover) !important;
+.tmr-lib-tabs button.tmr-lib-tab {
+	padding: 6px 12px;
+	background: transparent;
+	box-shadow: none;
+	color: var(--sidebar-accent-foreground);
+}
+
+
+.tmr-lib-tabs button.tmr-lib-tab:hover:not(.tmr-lib-tab-active) {
+	background: var(--hover-popover);
 }
 
 .tmr-lib-tab.tmr-lib-tab-active {
-	color: var(--foreground) !important;
 	font-weight: 600;
+}
+
+.tmr-lib-tabs button.tmr-lib-tab.tmr-lib-tab-active {
+	color: var(--foreground);
 }
 
 /* Tertiary icon buttons (Add-Folder / Search / Import — 26XXR). 33×33, filled
@@ -4857,14 +5803,17 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	flex: 0 0 auto;
 	width: 33px;
 	height: 33px;
-	padding: 0 !important;
-	border: 1px solid var(--border) !important;
-	border-radius: var(--radius-min) !important;
-	background: var(--popover) !important;
-	box-shadow: none !important;
-	color: var(--muted-foreground) !important;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-min);
 	cursor: pointer;
 	transition: border-color 150ms ease, color 150ms ease;
+}
+
+.tmr-library button.tmr-lib-icon-btn {
+	padding: 0;
+	background: var(--popover);
+	box-shadow: none;
+	color: var(--muted-foreground);
 }
 
 /* Gated, because touch latches `:hover` onto whatever was last tapped and holds
@@ -4874,15 +5823,18 @@ body.is-mobile .tmr-highlights-item-delete::after {
    the reader's chrome reveal documents; same fix. */
 @media (hover: hover) {
 	.tmr-lib-icon-btn:hover {
-		border-color: var(--tmr-c-examine) !important;
-		color: var(--tmr-c-examine) !important;
+		border-color: var(--tmr-c-examine);
+	}
+
+	.tmr-library button.tmr-lib-icon-btn:hover {
+		color: var(--tmr-c-examine);
 	}
 }
 
 .tmr-lib-icon-btn svg {
 	width: 18px;
 	height: 18px;
-	color: inherit !important;
+	color: inherit;
 }
 
 /* 3C-mode toggle: the icon-button shell, but the 3C logo path inherits the
@@ -4893,8 +5845,11 @@ body.is-mobile .tmr-highlights-item-delete::after {
 
 .tmr-lib-3c-btn.tmr-lib-3c-btn-active,
 .tmr-lib-3c-btn.tmr-lib-3c-btn-active:hover {
-	border-color: var(--primary) !important;
-	color: var(--primary) !important;
+	border-color: var(--primary);
+}
+
+.tmr-library button.tmr-lib-3c-btn.tmr-lib-3c-btn-active {
+	color: var(--primary);
 }
 
 /* ── Exploded-epub import nudge ───────────────────────────────────────────── */
@@ -4921,11 +5876,8 @@ body.is-mobile .tmr-highlights-item-delete::after {
 }
 
 .tmr-lib-nudge-cta {
-	padding: 5px 14px !important;
-	border: 1px solid var(--hover-border) !important;
-	border-radius: var(--radius-pill) !important;
-	background: transparent !important;
-	box-shadow: none !important;
+	border: 1px solid var(--hover-border);
+	border-radius: var(--radius-pill);
 	color: var(--primary);
 	font-family: var(--font-mono);
 	font-size: 12px;
@@ -4933,9 +5885,18 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	transition: background 150ms ease, color 150ms ease;
 }
 
+.tmr-lib-nudge button.tmr-lib-nudge-cta {
+	padding: 5px 14px;
+	background: transparent;
+	box-shadow: none;
+}
+
 .tmr-lib-nudge-cta:hover {
-	background: var(--primary) !important;
 	color: var(--primary-foreground);
+}
+
+.tmr-lib-nudge button.tmr-lib-nudge-cta:hover {
+	background: var(--primary);
 }
 
 .tmr-lib-nudge-dismiss {
@@ -4944,12 +5905,15 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	justify-content: center;
 	width: 24px;
 	height: 24px;
-	padding: 0 !important;
-	border: none !important;
-	background: transparent !important;
-	box-shadow: none !important;
+	border: none;
 	color: var(--muted-foreground);
 	cursor: pointer;
+}
+
+.tmr-lib-nudge button.tmr-lib-nudge-dismiss {
+	padding: 0;
+	background: transparent;
+	box-shadow: none;
 }
 
 .tmr-lib-nudge-dismiss:hover {
@@ -4982,10 +5946,10 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	height: 33px;
 	box-sizing: border-box;
 	padding: 0 7px;
-	border: 1px solid var(--border) !important;
-	border-radius: var(--radius-min) !important;
-	background: var(--popover) !important;
-	box-shadow: none !important;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-min);
+	background: var(--popover);
+	box-shadow: none;
 	color: var(--muted-foreground);
 	cursor: pointer;
 	overflow: hidden;
@@ -4998,7 +5962,7 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	.tmr-lib-search:hover:not(.tmr-lib-search-open),
 	.tmr-lib-search:hover:not(.tmr-lib-search-open) .tmr-lib-search-icon {
 		color: var(--tmr-c-examine);
-		border-color: var(--tmr-c-examine) !important;
+		border-color: var(--tmr-c-examine);
 	}
 }
 
@@ -5009,9 +5973,9 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	   only the right padding widens for the clear button. */
 	padding: 0 8px 0 7px;
 	cursor: text;
-	border-color: var(--sidebar-border) !important;
-	border-radius: var(--radius-s) !important;
-	background: transparent !important;
+	border-color: var(--sidebar-border);
+	border-radius: var(--radius-s);
+	background: transparent;
 }
 
 .tmr-lib-search-icon {
@@ -5022,9 +5986,9 @@ body.is-mobile .tmr-highlights-item-delete::after {
 }
 
 .tmr-lib-search-icon svg {
-	width: 18px !important;
-	height: 18px !important;
-	color: inherit !important;
+	width: 18px;
+	height: 18px;
+	color: inherit;
 }
 
 .tmr-lib-search-input,
@@ -5033,15 +5997,20 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	width: 0;
 	min-width: 0;
 	height: auto;
-	padding: 0 !important;
-	border: none !important;
-	background: transparent !important;
-	box-shadow: none !important;
 	color: var(--foreground);
-	font-family: var(--font-secondary) !important;
-	font-size: 14px !important;
 	opacity: 0;
 	transition: opacity 160ms ease;
+}
+
+/* Tag + container outranks Obsidian's `input[type=text]` rules, :hover and
+   :focus included. */
+.tmr-lib-search input.tmr-lib-search-input {
+	padding: 0;
+	border: none;
+	background: transparent;
+	box-shadow: none;
+	font-family: var(--font-secondary);
+	font-size: 14px;
 }
 
 .tmr-lib-search-open .tmr-lib-search-input {
@@ -5065,10 +6034,6 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	flex-shrink: 0;
 	width: 0;
 	height: 20px;
-	padding: 0 !important;
-	border: none !important;
-	background: transparent !important;
-	box-shadow: none !important;
 	color: var(--muted-foreground);
 	cursor: pointer;
 	opacity: 0;
@@ -5076,13 +6041,20 @@ body.is-mobile .tmr-highlights-item-delete::after {
 	transition: opacity 160ms ease;
 }
 
+.tmr-lib-search button.tmr-lib-search-clear {
+	padding: 0;
+	border: none;
+	background: transparent;
+	box-shadow: none;
+}
+
 .tmr-lib-search-open .tmr-lib-search-clear {
 	width: 18px;
 	opacity: 1;
 }
 
-.tmr-lib-search-clear:hover {
-	color: var(--foreground) !important;
+button.tmr-lib-search-clear:hover {
+	color: var(--foreground);
 }
 
 .tmr-lib-search-clear svg {
@@ -5143,11 +6115,8 @@ body.is-mobile .tmr-highlights-item-delete::after {
    either: `auto` hands the tab back to its own `padding: 6px 12px`, which is
    the desktop rule above.
 
-   No `!important`, deliberately. Obsidian's `button { height: … }` carries none,
-   so this selector already outranks it — and an important here would outrank
-   the phone block's own `height: 31px !important` too (important declarations
-   are compared by specificity, and this selector is the stronger one), silently
-   overriding a value that was measured on device. */
+   The phone block's `.tmr-lib-tabs button.tmr-lib-tab` (same specificity,
+   later) keeps its measured 31px over this. */
 body.is-mobile .tmr-lib-tab {
 	height: auto;
 	min-height: 0;
@@ -5264,8 +6233,12 @@ body.is-mobile .tmr-root.tmr-library {
 	.tmr-root.tmr-chrome-visible .tmr-highlights-toggle,
 	.tmr-root.tmr-chrome-visible .tmr-page-nav,
 	.tmr-root.tmr-chrome-visible .tmr-search-bar:not(.tmr-search-bar-open) {
-		background: transparent !important;
 		color: var(--muted-foreground);
+	}
+
+	.tmr-root.tmr-chrome-visible button:is(.tmr-toc-toggle, .tmr-bookmark-toggle, .tmr-highlights-toggle, .tmr-page-nav),
+	.tmr-root.tmr-chrome-visible .tmr-search-bar:not(.tmr-search-bar-open) {
+		background: transparent;
 	}
 
 	/* (2) Small controls — keep the visual, extend the reach. Each sits inside
@@ -5346,7 +6319,7 @@ body.is-mobile .tmr-root.tmr-library {
 	   short title — `justify-content: space-between` pushes the progress row
 	   to the bottom of a card that has nothing to fill the middle with. */
 	.tmr-lib-card {
-		padding: 18px;
+		--tmr-lib-card-pad: 18px;
 		min-height: 0;
 	}
 
@@ -5390,9 +6363,12 @@ body.is-mobile .tmr-root.tmr-library {
 		flex: 0 0 auto;
 		display: flex;
 		align-items: center;
-		height: 31px !important;
-		min-height: 0 !important;
-		padding: 0 12px !important;
+	}
+
+	.tmr-lib-tabs button.tmr-lib-tab {
+		height: 31px;
+		min-height: 0;
+		padding: 0 12px;
 	}
 
 	/* The strip runs wider than everything else (7px vs the header's 13 and the
@@ -5467,36 +6443,36 @@ body.is-mobile .tmr-root.tmr-library {
 	   once they grew to 39. */
 	.tmr-lib-icon-btn,
 	.tmr-lib-search {
-		height: 39px !important;
-		min-height: 0 !important;
+		height: 39px;
+		min-height: 0;
 	}
 
 	.tmr-lib-icon-btn,
 	.tmr-lib-search:not(.tmr-lib-search-open) {
-		width: 39px !important;
-		min-width: 39px !important;
-		border-radius: var(--radius-s) !important;
+		width: 39px;
+		min-width: 39px;
+		border-radius: var(--radius-s);
 		justify-content: center;
 	}
 
 	.tmr-lib-icon-btn svg,
 	.tmr-lib-search-icon svg {
-		width: 19px !important;
-		height: 19px !important;
+		width: 19px;
+		height: 19px;
 	}
 
 	/* The field's × (`PXLbC` `TsGc5`): 15px, muted. `color: inherit` on the
 	   glyph because Obsidian's `.svg-icon` paints itself in `--icon-color`,
 	   brighter than the muted grey the button sets. The box is sized by the
 	   touch-target rule at the end of this block, not here. */
-	.tmr-lib-search-open .tmr-lib-search-clear {
-		color: var(--muted-foreground) !important;
+	.tmr-lib-search-open button.tmr-lib-search-clear {
+		color: var(--muted-foreground);
 	}
 
 	.tmr-lib-search-clear svg {
-		width: 15px !important;
-		height: 15px !important;
-		color: inherit !important;
+		width: 15px;
+		height: 15px;
+		color: inherit;
 	}
 
 	/* The search bar clips its children so the input can't spill during the
@@ -5607,7 +6583,7 @@ body.is-mobile .tmr-root.tmr-library {
 	.tmr-root.tmr-search-open .tmr-toc-toggle,
 	.tmr-root.tmr-search-open .tmr-bookmark-toggle,
 	.tmr-root.tmr-search-open .tmr-highlights-toggle {
-		opacity: 0 !important;
+		opacity: 0;
 		pointer-events: none;
 	}
 
@@ -5655,24 +6631,18 @@ body.is-mobile .tmr-root.tmr-library {
 		background: var(--hover-popover);
 	}
 
-	/* The centre pill is the one piece of new information on the phone, and it
-	   holds the same 174×30 rect in both states (Mobile/Default's chapter name
-	   and Mobile/UIActive's book title are the same box) — which is why the two
-	   labels are grid-stacked and cross-faded rather than one element whose
-	   text is swapped. A text swap would snap halfway through the plate's fade.
-
-	   Capped rather than fixed at 174px: a long chapter name should ellipsize,
-	   but a short one shouldn't drag an empty plate across the page. */
+	/* Two stacked labels cross-faded, not one whose text is swapped: a swap
+	   would snap halfway through the plate's fade. The width is fixed so neither
+	   label can change it. */
 	.tmr-toolbar-title {
 		display: grid;
 		align-items: center;
-		max-width: 174px;
+		width: 174px;
 		height: 30px;
 		padding: 0 6px;
 		box-sizing: border-box;
 		border-radius: var(--radius-min);
 		background: var(--background);
-		overflow: hidden;
 	}
 
 	.tmr-toolbar-title > span {
@@ -5720,8 +6690,9 @@ body.is-mobile .tmr-root.tmr-library {
 	   the spread), so a full-width sheet would otherwise have a progress bar
 	   floating on top of it. */
 	.tmr-root.tmr-pane-open .tmr-footer,
-	.tmr-root.tmr-pane-open .tmr-mobile-pages {
-		opacity: 0 !important;
+	.tmr-root.tmr-pane-open .tmr-mobile-pages,
+	.tmr-root.tmr-gloss-input-up .tmr-mobile-pages {
+		opacity: 0;
 		pointer-events: none;
 	}
 
@@ -5735,12 +6706,12 @@ body.is-mobile .tmr-root.tmr-library {
 	   it — iPad, which has no navbar — none of this applies and the footer
 	   keeps its in-flow layout. */
 
-	/* The numbers that shape the bar's reveal, as tokens because three elements
-	   have to move together — the bar, its dim, and the caption — and because
-	   this is tuned by eye on a device rather than derived.
+	/* The numbers that shape the chrome reveal, as tokens because the progress
+	   track and the caption have to agree, and because this is tuned by eye on a
+	   device rather than derived.
 
-	   `delay` is how long the bar waits for Obsidian's navbar to slide in before
-	   expanding behind it, and applies on summon only. `move` is the travel.
+	   `delay` is how long the caption waits for Obsidian's navbar to slide in
+	   before travelling, and applies on summon only. `move` is the travel.
 
 	   **Summoning and dismissing are not the same length**, because Obsidian's
 	   navbar isn't either — matching it in one direction while mismatching the
@@ -5765,10 +6736,11 @@ body.is-mobile .tmr-root.tmr-library {
 		   is. This is the fade *in* — the slow half. Leaving is housekeeping and
 		   wants to be quick; arriving is the moment you actually watch, and at
 		   the fade-out's speed the new wording snapped into place at its
-		   destination (device-reported). The fade-out value lives on
-		   `.tmr-caption-swapping`, and has to stay under `--tmr-chrome-move` so
-		   it finishes inside the travel and the swap lands unseen. */
+		   destination (device-reported). The fade-out has to stay under
+		   `--tmr-chrome-move` so it finishes inside the travel and the swap lands
+		   unseen. The progress track fades on the same pair. */
 		--tmr-caption-fade: 250ms;
+		--tmr-caption-fade-out: 120ms;
 	}
 
 	.tmr-root.tmr-navbar-tracked.tmr-chrome-visible {
@@ -5798,25 +6770,20 @@ body.is-mobile .tmr-root.tmr-library {
 		width: calc(var(--tmr-nav-w) - var(--tmr-nav-h));
 		top: calc(var(--tmr-nav-t) + var(--tmr-nav-h) - 6px);
 		height: 6px;
-		transition: left var(--tmr-chrome-move) ease, width var(--tmr-chrome-move) ease,
-			top var(--tmr-chrome-move) ease, height var(--tmr-chrome-move) ease,
-			opacity 200ms ease;
+		transition: opacity 200ms ease;
 	}
 
-	/* Chrome up: grow into the navbar's full rect. Obsidian paints the navbar
-	   above the reader and it is translucent and blurred, so the bar shows
-	   through it and the navbar itself reads as chapter progress.
-	   The delay lets Obsidian's navbar finish sliding in first — the bar is
-	   meant to be read *through* the navbar, so expanding ahead of it showed
-	   the growth against bare page and gave away the trick (device-reported).
-	   Declared on the expanded state only, so collapsing snaps back with the
-	   navbar rather than lingering after it. */
+	/* Chrome up: take the navbar's full rect, so the back pill and marker are
+	   placed against the navbar that now carries the fill. The rect swaps in one
+	   step, held until the track has faded out, so nothing is seen growing. */
 	.tmr-root.tmr-navbar-tracked.tmr-chrome-visible .tmr-footer {
 		left: var(--tmr-nav-l);
 		width: var(--tmr-nav-w);
 		top: var(--tmr-nav-t);
 		height: var(--tmr-nav-h);
-		transition-delay: var(--tmr-chrome-delay);
+		transition: left 0s var(--tmr-caption-fade-out), width 0s var(--tmr-caption-fade-out),
+			top 0s var(--tmr-caption-fade-out), height 0s var(--tmr-caption-fade-out),
+			opacity 200ms ease;
 	}
 
 	.tmr-root.tmr-navbar-tracked .tmr-progress-bar {
@@ -5832,22 +6799,26 @@ body.is-mobile .tmr-root.tmr-library {
 		background: var(--secondary);
 		border-radius: var(--radius-pill);
 		overflow: hidden;
-		transition: opacity var(--tmr-chrome-move) ease;
+		transition: opacity var(--tmr-caption-fade) ease;
 	}
 
-	/* Expanded, the bar is behind Obsidian's navbar and the navbar's icons have
-	   to stay readable on top of it — at full strength the fill swallowed them
-	   (device-reported, worst on the completed-chapter olive). Dropping the
-	   whole track rather than the fill alone keeps the two in proportion, so it
-	   still reads as one bar and not a fill on a brighter rail.
-
-	   This one number is the whole legibility trade: raise it and the progress
-	   reads better, lower it and the navbar does. */
+	/* Obsidian's opaque navbar carries the fill itself (`body.tmr-navbar-fill`),
+	   so the track fades out in place on the caption's timings. */
 	.tmr-root.tmr-navbar-tracked.tmr-chrome-visible .tmr-mobile-progress {
-		opacity: 0.4;
-		/* Dims in step with the expansion, not ahead of it — the dim only makes
-		   sense once the navbar is over the bar. */
-		transition-delay: var(--tmr-chrome-delay);
+		--tmr-caption-fade: var(--tmr-caption-fade-out);
+		opacity: 0;
+	}
+
+	/* The return dot belongs to the track: parked at either end, it would show
+	   from behind the navbar. */
+	.tmr-root.tmr-navbar-tracked .tmr-progress-back-marker {
+		transition: left 200ms ease, opacity var(--tmr-caption-fade) ease;
+	}
+
+	.tmr-root.tmr-navbar-tracked.tmr-chrome-visible .tmr-progress-back-marker {
+		--tmr-caption-fade: var(--tmr-caption-fade-out);
+		opacity: 0;
+		pointer-events: none;
 	}
 
 	.tmr-mobile-progress-fill {
@@ -5886,9 +6857,16 @@ body.is-mobile .tmr-root.tmr-library {
 		font-family: var(--font-mono);
 		font-size: 0.8125rem;
 		line-height: 1.2;
+		white-space: nowrap;
 		color: var(--muted-foreground);
 		pointer-events: none;
 		transition: top var(--tmr-chrome-move) ease, opacity var(--tmr-caption-fade) ease;
+	}
+
+	/* The Back pill stands 28px above the bar, on the caption's own row, so the
+	   caption moves up by its own height plus 3px while the pill is out. */
+	.tmr-root.tmr-navbar-tracked.tmr-back-showing:not(.tmr-chrome-visible) .tmr-mobile-pages {
+		top: calc(var(--tmr-nav-t) + var(--tmr-nav-h) - 37px - 0.975rem);
 	}
 
 	/* Bookmarked resting page (Mobile/Default/BookmarkActive): the caption takes
@@ -5935,7 +6913,7 @@ body.is-mobile .tmr-root.tmr-library {
 	   style it moves *to*, so adding the class fades out at this value and
 	   removing it fades in at the one above. */
 	.tmr-mobile-pages.tmr-caption-swapping {
-		--tmr-caption-fade: 120ms;
+		--tmr-caption-fade: var(--tmr-caption-fade-out);
 		opacity: 0;
 	}
 
@@ -5987,11 +6965,11 @@ body.is-mobile .tmr-root.tmr-library {
 	   `::after`: the open bar clips its children, so an overspilling pseudo-
 	   element would be trimmed back to roughly the size it started at. The icon
 	   is sized independently (`--icon-size`), so nothing looks bigger. */
-	.tmr-search-bar-open .tmr-book-search-clear,
-	.tmr-lib-search-open .tmr-lib-search-clear {
+	.tmr-search-bar-open button.tmr-book-search-clear,
+	.tmr-lib-search-open button.tmr-lib-search-clear {
 		width: 2rem;
-		height: 100% !important;
-		border-radius: 0 !important;
+		height: 100%;
+		border-radius: 0;
 	}
 
 	/* That 2rem box centres its 15px glyph, so the × sat 8.5px further in than

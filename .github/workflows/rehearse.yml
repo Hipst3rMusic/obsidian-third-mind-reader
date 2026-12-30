@@ -1,0 +1,27 @@
+name: Rehearse the signed build
+
+on:
+  push:
+    branches: ["1.1.0-preview"]
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+jobs:
+  rehearse:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run build
+      - uses: actions/attest@v4
+        with:
+          subject-path: |
+            main.js
+            styles.css
+      - run: shasum -a 256 main.js styles.css
