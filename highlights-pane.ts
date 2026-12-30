@@ -29,18 +29,27 @@ import {
 	setTooltip,
 } from "obsidian";
 import {
+	activeProvider,
 	chat,
+	defaultProvider,
 	probeModelLoaded,
 	probeProvider,
+	REASONING_EFFORTS,
+	setSessionProvider,
+	supportsReasoningEffort,
 	tokenBudget,
 	type AiProvider,
 	type ChatMessage,
+	type ReasoningEffort,
 } from "./ai-client";
 import {
-	ANNOTATION_MODES,
 	BOOKMARK_MODE,
-	GLOSS_AI_MODES,
+	isAiMode,
 	GLOSS_PLACEHOLDERS,
+	anchorTokens,
+	annotationMode,
+	barModes,
+	appendUserTurn,
 	applyGlossTheme,
 	existingSourceLink,
 	findCalloutBounds,
@@ -125,6 +134,9 @@ export const DEFAULT_SYSTEM_PROMPTS: Record<AiPromptMode, string> = {
 		+ `no headings, tables, or diagrams.`,
 };
 
+/** What an option someone added sends until they write their own prompt. */
+export const DEFAULT_CUSTOM_PROMPT = `You are a helpful reading assistant for "{book}".`;
+
 /** FNV-1a hashes of every default that was saved as a full copy (0.5.0–1.0.2).
  *  Frozen: prompts are now stored only when edited, so later defaults never need adding. */
 const LEGACY_DEFAULT_PROMPT_HASHES = new Set([
@@ -155,9 +167,9 @@ export function buildGlossSystemPrompt(
 	const quoteCtx = saved.quote.trim()
 		? `\n\nSelected passage:\n"${saved.quote.trim()}"`
 		: "";
-	const template = settings.systemPrompts[saved.mode as AiPromptMode]
+	const template = settings.systemPrompts[saved.mode]
 		?? DEFAULT_SYSTEM_PROMPTS[saved.mode as AiPromptMode]
-		?? `You are a helpful reading assistant for "{book}".`;
+		?? DEFAULT_CUSTOM_PROMPT;
 	return template.replace(/\{book\}/g, title) + quoteCtx;
 }
 
@@ -171,7 +183,7 @@ export interface HighlightsPaneSettings extends GlossHostSettings {
 	/** Mobile only: force every AI submission into the deferred queue. */
 	deferAiToDesktop: boolean;
 	/** Edited prompts only; a missing mode uses DEFAULT_SYSTEM_PROMPTS. */
-	systemPrompts: Partial<Record<AiPromptMode, string>>;
+	systemPrompts: Partial<Record<string, string>>;
 	/** Per-document record; only `pane` is the pane's business. Keyed by vault
 	 *  path, shared with the reader's position store. */
 	bookPositions: Record<string, { pane?: PaneTab }>;
@@ -271,6 +283,10 @@ function isQueued(saved: SavedHighlight): boolean {
 	return saved.aiState === "pending" && !saved.livePhase;
 }
 
+function entryKey(s: SavedHighlight): string {
+	return [s.mode, s.createdAt, ...anchorTokens(s)].join(" ");
+}
+
 function queuedLabel(): string {
 	return Platform.isMobile ? "Queued — processes on desktop" : "Queued";
 }
@@ -362,6 +378,14 @@ export async function pickModel(
 }
 
 export class HighlightsPane extends Component {
+	/** Owns every listener on the mounted DOM, so a remount lets the old DOM go. */
+	private shell = this.addChild(new Component());
+	/** Same for the parts redrawn within a mount: each redraw replaces its owner. */
+	private rows = this.shell.addChild(new Component());
+	private cards = this.shell.addChild(new Component());
+	private chat = this.shell.addChild(new Component());
+	private logTurns = new WeakMap<HTMLElement, Component>();
+
 	// ─── DOM ────────────────────────────────────────────────────────────────
 	private panelEl: HTMLElement | null = null;
 	private toggleEl: HTMLElement | null = null;
@@ -388,6 +412,7 @@ export class HighlightsPane extends Component {
 	 *  in the Annotations pane; null when no editor is open. Render-state, so the
 	 *  editor survives the full re-renders triggered elsewhere. */
 	private editingNoteIdx: number | null = null;
+	private noteEditor: { idx: number; saved: SavedHighlight; input: HTMLInputElement; commit: () => void } | null = null;
 	/** Section IDs whose Annotations-pane chapter group is collapsed. In-memory
 	 *  only — resets to all-expanded when a book opens (cleared by `reset`). */
 	private collapsedSections = new Set<string>();
@@ -405,6 +430,7 @@ export class HighlightsPane extends Component {
 	 *  when the hosting chat screen closes or the view unloads so a stream
 	 *  never outlives its surface. Null when no exchange is running. */
 	private activeStreamAbort: AbortController | null = null;
+	private awaitingReply = new Set<SavedHighlight>();
 	/** Monotonic render token + per-log generation. `renderConversationLog` is
 	 *  async (awaits MarkdownRenderer per turn); concurrent calls on the same log
 	 *  would interleave into one tree. A render checks its generation after each
@@ -461,6 +487,7 @@ export class HighlightsPane extends Component {
 	reset(): void {
 		this.collapsedSections.clear();
 		this.editingNoteIdx = null;
+		this.noteEditor = null;
 		// Close any open chat screen — its dataset idx points into the old
 		// book's savedHighlights and must not survive into the next one.
 		if (this.activeConvIdx !== -1 || this.convChatEl?.dataset.conversationIdx) {
@@ -480,6 +507,8 @@ export class HighlightsPane extends Component {
 		// otherwise switching books with the pane open leaves `open === true`
 		// against a closed panel and the next toggle is swallowed closing it.
 		this.open = false;
+		this.removeChild(this.shell);
+		this.shell = this.addChild(new Component());
 		this.toggleEl = null;
 		// Mirrors the TOC shell but slides in from the right. The floating
 		// hover-reveal toggle is the reader's affordance; the PDF host opts out
@@ -488,7 +517,7 @@ export class HighlightsPane extends Component {
 			const hlToggle = root.createEl("button", { cls: "tmr-highlights-toggle" });
 			setIcon(hlToggle, "pencil-line");
 			hlToggle.ariaLabel = "Highlights";
-			this.registerDomEvent(hlToggle, "click", () => this.toggle());
+			this.shell.registerDomEvent(hlToggle, "click", () => this.toggle());
 			this.toggleEl = hlToggle;
 		}
 
@@ -502,12 +531,12 @@ export class HighlightsPane extends Component {
 		const hlNote = hlHeader.createEl("button", { cls: "tmr-pane-hdr-btn tmr-highlights-note" });
 		setIcon(hlNote, "file-pen");
 		setTooltip(hlNote, "Open annotation notes");
-		this.registerDomEvent(hlNote, "click", () => this.openCompanionDoc());
+		this.shell.registerDomEvent(hlNote, "click", () => this.openCompanionDoc());
 		this.noteBtnEl = hlNote;
 		this.refreshCompanionDocButton();
 		const hlClose = hlHeader.createEl("button", { cls: "tmr-pane-hdr-btn tmr-highlights-close" });
 		setIcon(hlClose, "x");
-		this.registerDomEvent(hlClose, "click", () => this.toggle());
+		this.shell.registerDomEvent(hlClose, "click", () => this.toggle());
 
 		// Tab bar (Annotations / Conversations) lives between the header and
 		// the content. Two segmented buttons; click swaps which list is
@@ -518,15 +547,17 @@ export class HighlightsPane extends Component {
 		const annTab = tabs.createEl("button", {
 			cls: "tmr-pane-tab",
 			text: "Annotations",
+			attr: { "data-label": "Annotations" },
 		});
 		annTab.dataset.paneTab = "annotations";
 		const convTab = tabs.createEl("button", {
 			cls: "tmr-pane-tab",
 			text: "Conversations",
+			attr: { "data-label": "Conversations" },
 		});
 		convTab.dataset.paneTab = "conversations";
-		this.registerDomEvent(annTab, "click", () => this.setTab("annotations"));
-		this.registerDomEvent(convTab, "click", () => this.setTab("conversations"));
+		this.shell.registerDomEvent(annTab, "click", () => this.setTab("annotations"));
+		this.shell.registerDomEvent(convTab, "click", () => this.setTab("conversations"));
 		this.paneTabsEl = tabs;
 
 		this.listEl = hlPanel.createDiv({ cls: "tmr-highlights-list" });
@@ -543,7 +574,7 @@ export class HighlightsPane extends Component {
 		this.host.makeResizable(hlPanel, "left");
 
 		const hlBackdrop = root.createDiv({ cls: "tmr-highlights-backdrop" });
-		this.registerDomEvent(hlBackdrop, "click", () => this.toggle());
+		this.shell.registerDomEvent(hlBackdrop, "click", () => this.toggle());
 		this.backdropEl = hlBackdrop;
 	}
 
@@ -664,7 +695,7 @@ export class HighlightsPane extends Component {
 			const btn = optionsEl.createEl("button", { cls: "tmr-conv-sort-btn", text: label });
 			btn.dataset.sortKey = key;
 			btn.toggleClass("tmr-conv-sort-btn-active", this.convSort === key);
-			this.registerDomEvent(btn, "click", () => {
+			this.shell.registerDomEvent(btn, "click", () => {
 				if (this.convSort === key) return;
 				this.convSort = key;
 				optionsEl.querySelectorAll<HTMLElement>(".tmr-conv-sort-btn").forEach((b) => {
@@ -678,12 +709,17 @@ export class HighlightsPane extends Component {
 		const filterBtn = row.createEl("button", { cls: "tmr-conv-filter-btn" });
 		setIcon(filterBtn, "list-filter");
 		setTooltip(filterBtn, "Sort conversations");
-		this.registerDomEvent(filterBtn, "click", (e: MouseEvent) => {
+		this.shell.registerDomEvent(filterBtn, "click", (e: MouseEvent) => {
 			e.stopPropagation();
 			this.convFilterOpen = !this.convFilterOpen;
 			filterBtn.toggleClass("tmr-conv-filter-btn-active", this.convFilterOpen);
 			optionsEl.toggleClass("tmr-conv-filter-options-open", this.convFilterOpen);
 		});
+	}
+
+	private renew(region: Component): Component {
+		this.shell.removeChild(region);
+		return this.shell.addChild(new Component());
 	}
 
 	/** Dispatch render to whichever list is currently active. Re-running
@@ -701,8 +737,43 @@ export class HighlightsPane extends Component {
 	private renderHighlightsList(): void {
 		const list = this.listEl;
 		if (!list) return;
+		const editor = this.noteEditor?.idx === this.editingNoteIdx ? this.noteEditor : null;
+		const typing = editor !== null && editor.input === editor.input.doc.activeElement;
+		if (editor) {
+			const idx = typing ? this.indexOfNote(editor.saved) : -1;
+			this.editingNoteIdx = idx === -1 ? null : idx;
+		}
+		// Removing a focused editor fires the blur that saves and closes it, so its listeners
+		// go first when the redraw carries the edit on.
+		if (typing && this.editingNoteIdx !== null) this.rows = this.renew(this.rows);
 		list.empty();
+		this.rows = this.renew(this.rows);
+		this.renderHighlightRows(list);
 
+		const next = this.noteEditor?.input;
+		if (typing && next) {
+			next.value = editor.input.value;
+			next.focus();
+			next.setSelectionRange(editor.input.selectionStart, editor.input.selectionEnd);
+		}
+	}
+
+	/** Re-reading the note replaces and reorders `saved`, so an edit finds its entry by anchor. */
+	private indexOfNote(note: SavedHighlight): number {
+		const at = this.saved.indexOf(note);
+		if (at !== -1) return at;
+		return this.saved.findIndex((s) => entryKey(s) === entryKey(note));
+	}
+
+	/** Call before re-reading the note: a reply lands on the entry it was asked from, so that entry
+	 *  has to outlive the re-read. */
+	keepAwaiting(): (parsed: SavedHighlight[]) => SavedHighlight[] {
+		const awaiting = new Map([...this.awaitingReply].map((s) => [entryKey(s), s]));
+		return (parsed) => parsed.map((s) => awaiting.get(entryKey(s)) ?? s);
+	}
+
+	private renderHighlightRows(list: HTMLElement): void {
+		this.noteEditor = null;
 		if (this.saved.length === 0) {
 			list.createDiv({
 				cls: "tmr-highlights-empty",
@@ -775,7 +846,7 @@ export class HighlightsPane extends Component {
 			const countEl = header.createDiv({ cls: "tmr-section-count" });
 			setIcon(countEl.createSpan({ cls: "tmr-section-count-icon" }), "bookmark");
 			countEl.createSpan({ cls: "tmr-section-count-num", text: String(count) });
-			this.registerDomEvent(header, "click", () => {
+			this.rows.registerDomEvent(header, "click", () => {
 				const nowCollapsed = !this.collapsedSections.has(sectionId);
 				if (nowCollapsed) this.collapsedSections.add(sectionId);
 				else this.collapsedSections.delete(sectionId);
@@ -794,10 +865,7 @@ export class HighlightsPane extends Component {
 		item.dataset.highlightIdx = String(idx);
 
 		const iconEl = item.createSpan({ cls: "tmr-highlights-item-icon" });
-		// ANNOTATION_MODES, not GLOSS_MODES: bookmarks appear in this list but
-		// never as a GlossBar tile, so they're absent from the tile array.
-		const modeMeta = ANNOTATION_MODES.find((m) => m.id === saved.mode);
-		if (modeMeta) setIcon(iconEl, modeMeta.icon);
+		setIcon(iconEl, annotationMode(this.host.settings(), saved.mode).icon);
 
 		const body = item.createDiv({ cls: "tmr-highlights-item-body" });
 		const quote = saved.quote.replace(/\s+/g, " ").trim();
@@ -812,13 +880,13 @@ export class HighlightsPane extends Component {
 		const note = saved.userText.trim();
 		const noteEditable = saved.mode === "emphasise" || saved.mode === BOOKMARK_MODE.id;
 		if (this.editingNoteIdx === idx && noteEditable) {
-			this.renderNoteEditor(body, idx, saved.userText);
+			this.renderNoteEditor(body, idx, saved);
 		} else if (note.length > 0) {
 			const noteEl = body.createDiv({ cls: "tmr-highlights-item-note", text: note });
 			if (noteEditable) {
 				noteEl.addClass("tmr-highlights-item-note-editable");
 				noteEl.setAttr("title", "Click to edit");
-				this.registerDomEvent(noteEl, "click", (e) => {
+				this.rows.registerDomEvent(noteEl, "click", (e) => {
 					e.stopPropagation();
 					this.editingNoteIdx = idx;
 					this.renderHighlightsList();
@@ -829,7 +897,7 @@ export class HighlightsPane extends Component {
 				cls: "tmr-highlights-item-add-note",
 				text: "+ Add a note",
 			});
-			this.registerDomEvent(addEl, "click", (e) => {
+			this.rows.registerDomEvent(addEl, "click", (e) => {
 				e.stopPropagation();
 				this.editingNoteIdx = idx;
 				this.renderHighlightsList();
@@ -844,53 +912,55 @@ export class HighlightsPane extends Component {
 				attr: { "aria-label": "Delete annotation" },
 			});
 			setIcon(delBtn, "trash-2");
-			this.registerDomEvent(delBtn, "click", (e) => {
+			this.rows.registerDomEvent(delBtn, "click", (e) => {
 				e.stopPropagation();
 				void this.deleteHighlightAt(idx);
 			});
 		}
 
-		this.registerDomEvent(item, "click", () => {
+		this.rows.registerDomEvent(item, "click", () => {
 			this.host.jumpToSource(idx, true);
 		});
 	}
 
 	/** Render the inline note editor into an Annotations-pane row. Commits on
-	 *  Enter or blur, cancels on Escape. The blur commit is deferred so an
-	 *  Enter/Escape keystroke or a click on another control wins the race before
-	 *  the list re-renders the input away. */
-	private renderNoteEditor(container: HTMLElement, idx: number, initial: string): void {
+	 *  Enter or blur, and on Escape through the host's `closeNoteEditor`. The blur
+	 *  commit is deferred so a click on another control wins the race before the
+	 *  list re-renders the input away. */
+	private renderNoteEditor(container: HTMLElement, idx: number, saved: SavedHighlight): void {
 		const input = container.createEl("input", { cls: "tmr-highlights-note-input", type: "text" });
-		input.value = initial;
+		input.value = saved.userText;
 		input.placeholder = GLOSS_PLACEHOLDERS["emphasise"] ?? "your thought…";
 		// Keep pointer/keyboard activity inside the editor from bubbling to the
 		// row's jump-to-highlight handler.
-		this.registerDomEvent(input, "click", (e) => e.stopPropagation());
-		this.registerDomEvent(input, "mousedown", (e) => e.stopPropagation());
+		this.rows.registerDomEvent(input, "click", (e) => e.stopPropagation());
+		this.rows.registerDomEvent(input, "mousedown", (e) => e.stopPropagation());
 
 		let settled = false;
 		const commit = () => {
 			if (settled) return;
 			settled = true;
-			void this.commitNoteEdit(idx, input.value);
+			void this.commitNoteEdit(this.indexOfNote(saved), input.value);
 		};
-		this.registerDomEvent(input, "keydown", (e) => {
-			if (e.key === "Enter") {
-				e.preventDefault();
-				commit();
-			} else if (e.key === "Escape") {
-				e.preventDefault();
-				settled = true;
-				this.cancelNoteEdit();
-			}
+		this.noteEditor = { idx, saved, input, commit };
+		this.rows.registerDomEvent(input, "keydown", (e) => {
+			if (e.key !== "Enter") return;
+			e.preventDefault();
+			commit();
 		});
-		this.registerDomEvent(input, "blur", () => window.setTimeout(commit, 120));
-		window.requestAnimationFrame(() => { input.focus(); input.select(); });
+		this.rows.registerDomEvent(input, "blur", () => window.setTimeout(commit, 120));
+		window.requestAnimationFrame(() => {
+			if (input === input.doc.activeElement) return;
+			input.focus();
+			input.select();
+		});
 	}
 
-	private cancelNoteEdit(): void {
-		this.editingNoteIdx = null;
-		this.renderHighlightsList();
+	/** Escape's first layer: save and close an open note editor. False when there is none. */
+	closeNoteEditor(): boolean {
+		if (this.editingNoteIdx === null || !this.noteEditor) return false;
+		this.noteEditor.commit();
+		return true;
 	}
 
 	/** An empty value clears the note back to a bare callout. Public because the
@@ -961,14 +1031,20 @@ export class HighlightsPane extends Component {
 	 *  (`openConversation`), which replaces the list content until the back
 	 *  button returns to it. */
 	private renderConversationsList(): void {
+		this.renderConversationCards();
+		this.restoreOpenConversation();
+	}
+
+	private renderConversationCards(): void {
 		const list = this.convCardsEl;
 		if (!list) return;
 		list.empty();
+		this.cards = this.renew(this.cards);
 
 		const showBare = this.host.settings().showBareFlaggedConversations;
 		const conversations = this.saved
 			.map((saved, idx) => ({ saved, idx }))
-			.filter(({ saved }) => GLOSS_AI_MODES.has(saved.mode))
+			.filter(({ saved }) => isAiMode(saved.mode))
 			.filter(({ saved }) => showBare || !this.isBareFlagged(saved));
 
 		const hasConversations = conversations.length > 0;
@@ -978,9 +1054,12 @@ export class HighlightsPane extends Component {
 			// A chat can't stay open with nothing to return to (e.g. the last
 			// conversation was just deleted) — fall back to the empty state.
 			if (this.convChatEl?.dataset.conversationIdx !== undefined) this.closeConversation();
+			const names = barModes(this.host.settings()).filter((m) => isAiMode(m.id)).map((m) => m.label);
+			const last = names.pop();
+			const choices = names.length ? `${names.join(", ")} or ${last}` : last;
 			list.createDiv({
 				cls: "tmr-highlights-empty",
-				text: "No conversations yet — use Explain, Examine, Exclaim or Enquiry on a selection to start one.",
+				text: choices ? `No conversations yet — use ${choices} on a selection to start one.` : "No conversations yet.",
 			});
 			return;
 		}
@@ -1057,20 +1136,22 @@ export class HighlightsPane extends Component {
 			const chevron = row.createSpan({ cls: "tmr-conv-card-chevron" });
 			setIcon(chevron, "chevron-right");
 
-			this.registerDomEvent(row, "click", () => {
+			this.cards.registerDomEvent(row, "click", () => {
 				this.openConversation(idx);
 			});
 		}
+	}
 
-		// Re-render any open chat screen against the fresh data (tab switch,
-		// data refresh, pane reopen). The screen's dataset survives the list
-		// rebuild — it lives outside `convCardsEl`. Restore without navigating:
-		// a persisted open chat must not yank the reader back to its source.
+	/** Re-render any open chat screen against the fresh data (tab switch,
+	 *  data refresh, pane reopen). The screen's dataset survives the list
+	 *  rebuild — it lives outside `convCardsEl`. Restore without navigating:
+	 *  a persisted open chat must not yank the reader back to its source. */
+	private restoreOpenConversation(): void {
 		const openIdxStr = this.convChatEl?.dataset.conversationIdx;
 		if (openIdxStr !== undefined) {
 			const openIdx = parseInt(openIdxStr, 10);
 			const openSaved = this.saved[openIdx];
-			if (openSaved && GLOSS_AI_MODES.has(openSaved.mode)) {
+			if (openSaved && isAiMode(openSaved.mode)) {
 				this.openConversation(openIdx, false);
 			} else {
 				// The conversation is gone (deleted / book changed) — fall back
@@ -1078,6 +1159,15 @@ export class HighlightsPane extends Component {
 				this.closeConversation();
 			}
 		}
+	}
+
+	/** The exchange has already redrawn its own log, so the open chat (and any
+	 *  half-typed message in it) only needs rebuilding when that log is stale. */
+	private refreshAfterExchange(saved: SavedHighlight, log: HTMLElement | null): void {
+		if (this.paneTab !== "conversations") return;
+		this.renderConversationCards();
+		if (log?.isConnected && this.saved[this.activeConvIdx] === saved) this.host.repaintHighlights();
+		else this.restoreOpenConversation();
 	}
 
 	/** Resolve the muted-italic preview line for a conversation card based on
@@ -1113,7 +1203,12 @@ export class HighlightsPane extends Component {
 		const saved = this.saved[idx];
 		if (!screen || !saved) return;
 
+		const restoring = screen.dataset.conversationIdx === String(idx);
+		const typed = restoring ? screen.querySelector<HTMLTextAreaElement>(".tmr-conv-textarea") : null;
+		const wasFocused = typed !== null && typed === typed.doc.activeElement;
+
 		screen.empty();
+		this.chat = this.renew(this.chat);
 		screen.dataset.conversationIdx = String(idx);
 		screen.dataset.glossMode = saved.mode;
 		this.conversationsListEl?.addClass("tmr-conv-chat-open");
@@ -1122,12 +1217,19 @@ export class HighlightsPane extends Component {
 		const back = screen.createEl("button", { cls: "tmr-conv-back" });
 		setIcon(back, "chevron-left");
 		setTooltip(back, "Back to conversations");
-		this.registerDomEvent(back, "click", (e: MouseEvent) => {
+		this.chat.registerDomEvent(back, "click", (e: MouseEvent) => {
 			e.stopPropagation();
 			this.closeConversation();
 		});
 
 		this.renderConversationSurface(screen, saved);
+		const textarea = screen.querySelector<HTMLTextAreaElement>(".tmr-conv-textarea");
+		if (typed?.value && textarea) {
+			textarea.value = typed.value;
+			textarea.setSelectionRange(typed.selectionStart, typed.selectionEnd);
+			textarea.dispatchEvent(new Event("input"));
+		}
+		if (wasFocused) textarea?.focus();
 		// Pin the highlight in active styling for the duration of the open
 		// conversation. On an explicit open, also jump the reader to the source
 		// paragraph; on a restore, repaint styling without navigating so the
@@ -1185,54 +1287,41 @@ export class HighlightsPane extends Component {
 		setIcon(sendBtn, "send-horizontal");
 		sendBtn.disabled = true;
 
-		// Bottom: model picker + settings button. The label surfaces the
-		// user-given provider name from settings (provider.id), not the raw
-		// model id — the picker dialog still lists raw model ids; the hover
-		// tooltip carries the currently resolved one.
 		const chatboxBottom = chatbox.createDiv({ cls: "tmr-conv-chatbox-bottom" });
-		const provider = this.getActiveProvider();
 		const modelPicker = chatboxBottom.createDiv({ cls: "tmr-conv-model-picker" });
-		setIcon(modelPicker, "chevron-down");
-		modelPicker.createSpan({ text: provider ? provider.id : "No model configured" });
-		if (provider?.defaultModel) setTooltip(modelPicker, provider.defaultModel);
-		// Clickable when a provider is resolved: opens the model browser for it
-		// and updates this provider's default model. No-op when unconfigured.
-		if (provider) {
+		this.labelModelPicker(modelPicker);
+		if (this.getActiveProvider()) {
 			modelPicker.addClass("tmr-conv-model-picker-clickable");
-			this.registerDomEvent(modelPicker, "click", (e: MouseEvent) => {
+			this.chat.registerDomEvent(modelPicker, "click", (e: MouseEvent) => {
 				e.stopPropagation();
-				void pickModel(this.app, provider, (model) => {
-					provider.defaultModel = model;
-					setTooltip(modelPicker, model);
-					void this.host.saveSettings();
-				});
+				this.openModelMenu(modelPicker, e);
 			});
 		}
 		const settingsBtn = chatboxBottom.createEl("button", { cls: "tmr-conv-settings-btn" });
 		setIcon(settingsBtn, "settings-2");
-		this.registerDomEvent(settingsBtn, "click", (e: MouseEvent) => {
+		this.chat.registerDomEvent(settingsBtn, "click", (e: MouseEvent) => {
 			e.stopPropagation();
 			this.openConvQuickSettings(settingsBtn, saved, log);
 		});
 
 		// Textarea auto-resize + send enable/disable.
-		this.registerDomEvent(textarea, "input", () => {
+		this.chat.registerDomEvent(textarea, "input", () => {
 			textarea.setCssProps({ height: "auto" });
 			textarea.setCssProps({ height: Math.min(textarea.scrollHeight, 80) + "px" });
 			sendBtn.disabled = textarea.value.trim().length === 0;
 		});
-		this.registerDomEvent(textarea, "click", (e: MouseEvent) => e.stopPropagation());
-		this.registerDomEvent(sendBtn, "click", (e: MouseEvent) => {
+		this.chat.registerDomEvent(textarea, "click", (e: MouseEvent) => e.stopPropagation());
+		this.chat.registerDomEvent(sendBtn, "click", (e: MouseEvent) => {
 			e.stopPropagation();
 			const text = textarea.value.trim();
-			if (!text) return;
+			if (!text || saved.livePhase) return;
 			textarea.value = "";
 			textarea.setCssProps({ height: "auto" });
 			sendBtn.disabled = true;
 			this.submitConversationMessage(saved, log, text);
 		});
-		this.registerDomEvent(chatbox, "click", (e: MouseEvent) => e.stopPropagation());
-		this.registerDomEvent(textarea, "keydown", (e: KeyboardEvent) => {
+		this.chat.registerDomEvent(chatbox, "click", (e: MouseEvent) => e.stopPropagation());
+		this.chat.registerDomEvent(textarea, "keydown", (e: KeyboardEvent) => {
 			if (e.key === "Enter" && !e.shiftKey) {
 				e.preventDefault();
 				if (!sendBtn.disabled) sendBtn.click();
@@ -1261,6 +1350,10 @@ export class HighlightsPane extends Component {
 		const seq = ++this.convRenderSeq;
 		this.convLogSeq.set(log, seq);
 		log.empty();
+		const stale = this.logTurns.get(log);
+		if (stale) this.chat.removeChild(stale);
+		const owner = this.chat.addChild(new Component());
+		this.logTurns.set(log, owner);
 		for (const turn of saved.turns) {
 			if (turn.role === "user") {
 				const wrap = log.createDiv({ cls: "tmr-conv-turn-user-wrap" });
@@ -1268,7 +1361,7 @@ export class HighlightsPane extends Component {
 			} else {
 				const wrap = log.createDiv({ cls: "tmr-conv-turn-ai-wrap" });
 				const bubble = wrap.createDiv({ cls: "tmr-conv-turn-ai-bubble" });
-				await this.renderAssistantBubble(bubble, turn.content);
+				await this.renderAssistantBubble(bubble, turn.content, owner);
 				// A newer render superseded us mid-await — stop before appending
 				// into the tree it has since rebuilt.
 				if (this.convLogSeq.get(log) !== seq) return;
@@ -1284,7 +1377,7 @@ export class HighlightsPane extends Component {
 				text: queuedLabel(),
 			});
 			if (this.getActiveProvider()) {
-				bubble.createEl("button", { cls: "tmr-turn-queued-run", text: "Generate response" })
+				bubble.createEl("button", { cls: "tmr-turn-action", text: "Generate response" })
 					.addEventListener("click", () => this.runQueuedExchange(saved, log));
 			}
 		} else if (saved.aiState === "pending") {
@@ -1313,25 +1406,29 @@ export class HighlightsPane extends Component {
 			}
 		} else if (saved.aiState === "error") {
 			const wrap = log.createDiv({ cls: "tmr-conv-turn-ai-wrap" });
-			wrap.createDiv({
+			const bubble = wrap.createDiv({
 				cls: "tmr-conv-turn-ai-bubble tmr-turn-error",
 				text: saved.aiError ?? "Model unreachable — check plugin settings.",
 			});
+			if (saved.turns[saved.turns.length - 1]?.role === "user") {
+				bubble.createEl("button", { cls: "tmr-turn-action", text: "Retry" })
+					.addEventListener("click", () => this.retryExchange(saved, log));
+			}
 		}
 	}
 
 	/** Render an assistant turn into `bubble` with full markdown support.
 	 *  `[N]` citation markers (Examine mode) are wired as hover-clickable pills
 	 *  via a DOM walk after markdown rendering. */
-	private async renderAssistantBubble(bubble: HTMLElement, content: string): Promise<void> {
+	private async renderAssistantBubble(bubble: HTMLElement, content: string, owner: Component): Promise<void> {
 		const { body, citations } = parseAssistantCitations(content);
-		await MarkdownRenderer.render(this.app, body, bubble, "", this);
-		if (citations.size > 0) this.wireCitationSpans(bubble, citations);
+		await MarkdownRenderer.render(this.app, body, bubble, "", owner);
+		if (citations.size > 0) this.wireCitationSpans(bubble, citations, owner);
 	}
 
 	/** Post-process rendered markdown in `root`: find bare `[N]` text nodes
 	 *  matching known citations and replace them with hover-clickable spans. */
-	private wireCitationSpans(root: HTMLElement, citations: Map<number, AssistantCitation>): void {
+	private wireCitationSpans(root: HTMLElement, citations: Map<number, AssistantCitation>, owner: Component): void {
 		const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
 		const replacements: Array<{ node: Text; parts: Array<string | number> }> = [];
 		let node: Text | null;
@@ -1365,10 +1462,10 @@ export class HighlightsPane extends Component {
 					span.className = "tmr-citation";
 					span.textContent = `[${part}]`;
 					span.dataset.citationNum = String(part);
-					this.registerDomEvent(span, "mouseenter", (e: MouseEvent) =>
+					owner.registerDomEvent(span, "mouseenter", (e: MouseEvent) =>
 						this.host.showCitationTooltip(`${cite.title} — ${cite.url}`, e));
-					this.registerDomEvent(span, "mouseleave", () => this.host.hideCitationTooltip());
-					this.registerDomEvent(span, "click", (e: MouseEvent) => {
+					owner.registerDomEvent(span, "mouseleave", () => this.host.hideCitationTooltip());
+					owner.registerDomEvent(span, "click", (e: MouseEvent) => {
 						e.stopPropagation(); e.preventDefault();
 						window.open(cite.url, "_blank");
 					});
@@ -1384,13 +1481,22 @@ export class HighlightsPane extends Component {
 		log: HTMLElement,
 		text: string,
 	): void {
-		saved.turns.push({ role: "user", content: text });
+		appendUserTurn(saved.turns, text);
 		saved.aiState = "pending";
+		delete saved.aiError;
 		void this.renderConversationLog(log, saved);
 		log.scrollTop = log.scrollHeight;
 
 		this.doAiExchange(saved, log).catch((err) =>
 			console.error("[ThirdMindReader] submitConversationMessage AI call failed", err),
+		);
+	}
+
+	private retryExchange(saved: SavedHighlight, log: HTMLElement): void {
+		saved.aiState = "pending";
+		delete saved.aiError;
+		this.doAiExchange(saved, log).catch((err) =>
+			console.error("[ThirdMindReader] retried AI call failed", err),
 		);
 	}
 
@@ -1444,11 +1550,16 @@ export class HighlightsPane extends Component {
 	 *  is empty — the first user turn is seeded from `saved.userText` before the
 	 *  API call fires. When called from `submitConversationMessage`, the user
 	 *  turn is already in `saved.turns`. */
-	private async doAiExchange(
-		saved: SavedHighlight,
-		log: HTMLElement | null,
-		bypassQueue = false,
-	): Promise<void> {
+	private async doAiExchange(saved: SavedHighlight, log: HTMLElement | null, bypassQueue = false): Promise<void> {
+		this.awaitingReply.add(saved);
+		try {
+			await this.exchange(saved, log, bypassQueue);
+		} finally {
+			this.awaitingReply.delete(saved);
+		}
+	}
+
+	private async exchange(saved: SavedHighlight, log: HTMLElement | null, bypassQueue: boolean): Promise<void> {
 		// Seed the first user turn from legacy userText when this is the
 		// initial auto-fire (turns array is empty at persistGloss time).
 		if (saved.turns.length === 0) {
@@ -1471,7 +1582,7 @@ export class HighlightsPane extends Component {
 			delete saved.livePhase; delete saved.streamingText;
 			if (log) { await this.renderConversationLog(log, saved); log.scrollTop = log.scrollHeight; }
 			await this.syncAiPendingFlag();
-			if (this.paneTab === "conversations") this.renderConversationsList();
+			this.refreshAfterExchange(saved, log);
 			new Notice("Queued — processes on desktop.");
 			return;
 		}
@@ -1482,7 +1593,7 @@ export class HighlightsPane extends Component {
 			delete saved.livePhase; delete saved.streamingText;
 			if (log) { await this.renderConversationLog(log, saved); log.scrollTop = log.scrollHeight; }
 			await this.patchCalloutInDoc(saved);
-			if (this.paneTab === "conversations") this.renderConversationsList();
+			this.refreshAfterExchange(saved, log);
 			return;
 		}
 		const model = provider.defaultModel;
@@ -1492,7 +1603,7 @@ export class HighlightsPane extends Component {
 			delete saved.livePhase; delete saved.streamingText;
 			if (log) { await this.renderConversationLog(log, saved); log.scrollTop = log.scrollHeight; }
 			await this.patchCalloutInDoc(saved);
-			if (this.paneTab === "conversations") this.renderConversationsList();
+			this.refreshAfterExchange(saved, log);
 			return;
 		}
 
@@ -1580,13 +1691,66 @@ export class HighlightsPane extends Component {
 		delete saved.streamingText;
 		if (log) { await this.renderConversationLog(log, saved); log.scrollTop = log.scrollHeight; }
 		await this.patchCalloutInDoc(saved);
-		if (this.paneTab === "conversations") this.renderConversationsList();
+		this.refreshAfterExchange(saved, log);
 	}
 
 	private getActiveProvider(): AiProvider | null {
-		const s = this.host.settings();
-		const primary = s.aiProviders.find((p) => p.id === s.aiDefaults.primaryProviderId);
-		return primary ?? s.aiProviders[0] ?? null;
+		return activeProvider(this.host.settings());
+	}
+
+	/** Shows the provider's name from settings rather than the raw model id; the tooltip carries the model. */
+	private labelModelPicker(picker: HTMLElement): void {
+		const provider = this.getActiveProvider();
+		picker.empty();
+		setIcon(picker, "chevron-down");
+		picker.createSpan({ text: provider ? provider.id : "No model configured" });
+		setTooltip(picker, provider?.defaultModel ?? "");
+	}
+
+	private openModelMenu(picker: HTMLElement, e: MouseEvent): void {
+		const settings = this.host.settings();
+		const active = this.getActiveProvider();
+		if (!active) return;
+		const fallbackId = defaultProvider(settings)?.id;
+		const menu = new Menu();
+		for (const provider of settings.aiProviders) {
+			menu.addItem((item) =>
+				item
+					.setTitle(provider.id === fallbackId ? `${provider.id} (default)` : provider.id)
+					.setChecked(provider.id === active.id)
+					.onClick(() => {
+						setSessionProvider(provider.id === fallbackId ? null : provider.id);
+						this.labelModelPicker(picker);
+					})
+			);
+		}
+		menu.addSeparator();
+		menu.addItem((item) =>
+			item
+				.setTitle("Change model…")
+				.setIcon("list")
+				.onClick(() => {
+					void pickModel(this.app, active, (model) => {
+						active.defaultModel = model;
+						this.labelModelPicker(picker);
+						void this.host.saveSettings();
+					});
+				})
+		);
+		if (active.id !== fallbackId) {
+			menu.addItem((item) =>
+				item
+					.setTitle(`Make ${active.id} the default`)
+					.setIcon("pin")
+					.onClick(async () => {
+						settings.aiDefaults.primaryProviderId = active.id;
+						setSessionProvider(null);
+						await this.host.saveSettings();
+						this.labelModelPicker(picker);
+					})
+			);
+		}
+		menu.showAtMouseEvent(e);
 	}
 
 	// ─── Companion-doc writers ──────────────────────────────────────────────
@@ -1598,14 +1762,14 @@ export class HighlightsPane extends Component {
 			// AI-bearing callouts are rebuilt from `turns`; non-AI (Emphasise)
 			// callouts carry a free-text note in `userText` instead.
 			await this.app.vault.process(file, (doc) =>
-				GLOSS_AI_MODES.has(saved.mode)
+				isAiMode(saved.mode)
 					? rewriteCalloutBody(doc, saved)
 					: this.rewriteEmphasiseNote(doc, saved),
 			);
 			// Every durable state change funnels through here, so this is the one
 			// place the discovery hint has to be kept honest — including the
 			// resolutions, which is what lets the flag clear itself.
-			if (GLOSS_AI_MODES.has(saved.mode)) await this.syncAiPendingFlag();
+			if (isAiMode(saved.mode)) await this.syncAiPendingFlag();
 		} catch (err) {
 			console.error("[ThirdMindReader] patchCalloutInDoc failed", err);
 		}
@@ -1659,8 +1823,9 @@ export class HighlightsPane extends Component {
 
 	/** Quick-settings popover for the chat-box gear icon. Anchored above the
 	 *  gear via `Menu.showAtPosition`. Items: bare-flag toggle (pane-scoped),
-	 *  reset-conversation (conversation-scoped, requires confirmation), and
-	 *  a link to the plugin settings tab. */
+	 *  reasoning effort (the active provider's setting), reset-conversation
+	 *  (conversation-scoped, requires confirmation), and a link to the plugin
+	 *  settings tab. */
 	private openConvQuickSettings(
 		anchor: HTMLElement,
 		saved: SavedHighlight,
@@ -1671,7 +1836,7 @@ export class HighlightsPane extends Component {
 
 		menu.addItem((item) =>
 			item
-				.setTitle("Show bare-flagged Exclaims/Enquiries")
+				.setTitle("Show conversations with no prompt")
 				.setIcon("eye")
 				.setChecked(settings.showBareFlaggedConversations)
 				.onClick(async () => {
@@ -1680,6 +1845,24 @@ export class HighlightsPane extends Component {
 					this.renderConversationsList();
 				})
 		);
+
+		const provider = this.getActiveProvider();
+		if (provider && supportsReasoningEffort(provider)) {
+			menu.addSeparator();
+			const efforts: (ReasoningEffort | undefined)[] = [undefined, ...REASONING_EFFORTS];
+			for (const effort of efforts) {
+				menu.addItem((item) =>
+					item
+						.setTitle(`Reasoning: ${effort ?? "model default"}`)
+						.setIcon(effort ? null : "brain")
+						.setChecked(provider.reasoningEffort === effort)
+						.onClick(async () => {
+							provider.reasoningEffort = effort;
+							await this.host.saveSettings();
+						})
+				);
+			}
+		}
 
 		menu.addSeparator();
 

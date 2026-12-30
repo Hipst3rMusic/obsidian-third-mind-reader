@@ -1,5 +1,6 @@
 import JSZip from "jszip";
 import DOMPurify from "dompurify";
+import { fb2ToEpubZip } from "./fb2";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -8,6 +9,8 @@ export interface EpubManifestItem {
 	href: string;         // path relative to OPF directory
 	mediaType: string;
 	properties?: string;
+	/** Characters of source, for judging a chapter's share of the book before its pages are counted. */
+	size?: number;
 }
 
 export interface EpubTocItem {
@@ -19,7 +22,7 @@ export interface EpubTocItem {
 export interface EpubLinkPreview {
 	kind: "text" | "image";
 	text?: string;
-	imageSrc?: string;
+	imageHref?: string;  // manifest href; resolve with imageUrl
 	caption?: string;
 }
 
@@ -30,11 +33,14 @@ export interface EpubCitation {
 
 export interface EpubBook {
 	title: string;
+	language: string | null;  // BCP 47 tag from dc:language
 	spine: EpubManifestItem[];
 	manifest: Record<string, EpubManifestItem>;
 	toc: EpubTocItem[];
-	imageMap: Record<string, string>;  // href → blob URL
-	blobUrls: string[];
+	/** The printed copy's pages, where the book lists them. */
+	pageList: { label: string; href: string }[];
+	images: Record<string, string>;  // manifest href → media type
+	imageUrls: Map<string, Promise<string | null>>;  // manifest href → live blob URL
 	opfDir: string;
 	cssCache: Record<string, string>;  // manifest-relative href → css text
 	citations: Record<number, EpubCitation>;  // citation number → text + navigable target
@@ -49,25 +55,78 @@ export interface ResolvedEpubHref {
 
 const previewDocCache = new WeakMap<EpubBook, Map<string, Promise<Document | null>>>();
 const PREVIEW_MAX_CHARS = 900;
+const PREVIEW_DOC_CACHE_SIZE = 4;
 const NOTEISH_PATH_RE = /(note|footnote|endnote|gloss|appendix|backmatter|reference|bibliograph|index)/i;
 const NOTEISH_ATTR_RE = /\b(footnote|endnote|gloss|glossary|glossdef|note|fn\d*|rfn\d*)\b/i;
 const NOTEISH_MARKER_RE = /^(?:\d+|[*†‡§¶])(?:[.)]|\s)\s*\S/;
 
 export function revokeImageUrls(book: EpubBook): void {
-	book.blobUrls.forEach((url) => URL.revokeObjectURL(url));
-	book.blobUrls = [];
+	book.imageUrls.forEach((url) => void url.then((u) => u && URL.revokeObjectURL(u)));
+	book.imageUrls.clear();
+}
+
+/** Marks an element whose image is drawn from the book; holds the manifest href. */
+export const IMAGE_ATTR = "data-tmr-img";
+const imageRootsInFlight = new WeakMap<EpubBook, Set<ParentNode>>();
+
+export function imageUrl(book: EpubBook, href: string): Promise<string | null> {
+	let url = book.imageUrls.get(href);
+	if (!url) {
+		const mediaType = book.images[href];
+		const file = mediaType ? book.zip.file(book.opfDir + href) : null;
+		url = file
+			? file.async("arraybuffer").then((bytes) => URL.createObjectURL(new Blob([bytes], { type: mediaType }))).catch(() => null)
+			: Promise.resolve(null);
+		book.imageUrls.set(href, url);
+	}
+	return url;
+}
+
+export async function attachImages(book: EpubBook, root: ParentNode): Promise<void> {
+	let inFlight = imageRootsInFlight.get(book);
+	if (!inFlight) imageRootsInFlight.set(book, inFlight = new Set());
+	inFlight.add(root);
+	try {
+		await Promise.all(Array.from(root.querySelectorAll(`[${IMAGE_ATTR}]`)).map(async (el) => {
+			const url = await imageUrl(book, el.getAttribute(IMAGE_ATTR) ?? "");
+			if (!url) return;
+			el.setAttribute(el.localName === "img" ? "src" : "href", url);
+		}));
+	} finally {
+		inFlight.delete(root);
+	}
+}
+
+/** Revokes every image URL not referenced under `keep` or a render still in flight. */
+export function releaseImages(book: EpubBook, keep: Iterable<ParentNode | null | undefined>): void {
+	const used = new Set<string>();
+	const collect = (root: ParentNode | null | undefined) =>
+		root?.querySelectorAll(`[${IMAGE_ATTR}]`).forEach((el) => used.add(el.getAttribute(IMAGE_ATTR) ?? ""));
+	for (const root of keep) collect(root);
+	imageRootsInFlight.get(book)?.forEach(collect);
+	for (const [href, url] of book.imageUrls) {
+		if (used.has(href)) continue;
+		book.imageUrls.delete(href);
+		void url.then((u) => u && URL.revokeObjectURL(u));
+	}
 }
 
 // ─── Parse from zip (standard .epub file) ────────────────────────────────────
 
+/** The file extensions the reader opens. FB2 arrives as an in-memory EPUB. */
+export const READER_EXTENSIONS = ["epub", "fb2", "fbz"];
+
+export async function parseBook(data: ArrayBuffer, extension: string): Promise<EpubBook> {
+	return extension === "epub" ? parseEpub(data) : parseEpubZip(await fb2ToEpubZip(data));
+}
+
 export async function parseEpub(data: ArrayBuffer): Promise<EpubBook> {
-	const zip = await JSZip.loadAsync(data);
+	return parseEpubZip(await JSZip.loadAsync(data));
+}
+
+async function parseEpubZip(zip: JSZip): Promise<EpubBook> {
 	const fs: EpubFS = {
 		readString: (p) => zip.file(p)!.async("string"),
-		readBytes: async (p) => {
-			const bytes = await zip.file(p)!.async("uint8array");
-			return bytes;
-		},
 		exists: async (p) => zip.file(p) !== null,
 	};
 	return { ...await parseWithFS(fs), zip };
@@ -78,21 +137,49 @@ export async function parseEpub(data: ArrayBuffer): Promise<EpubBook> {
 export interface EpubMeta {
 	title: string;
 	author: string;
+	cover: { bytes: Uint8Array; mediaType: string } | null;
 }
 
 /** Cheap metadata-only read: decompress just `container.xml` + the OPF and
  *  parse title + author. Unlike `parseEpub`/`parseWithFS` it does NOT decompress
  *  chapters, images, or CSS, and does not scan the spine for citations — so the
  *  Library can scan a whole folder without paying the full-load cost per book. */
-export async function readEpubMeta(data: ArrayBuffer): Promise<EpubMeta> {
-	const zip = await JSZip.loadAsync(data);
+export async function readBookMeta(data: ArrayBuffer, extension: string): Promise<EpubMeta> {
+	return readEpubMeta(extension === "epub" ? await JSZip.loadAsync(data) : await fb2ToEpubZip(data));
+}
+
+async function readEpubMeta(zip: JSZip): Promise<EpubMeta> {
 	const containerFile = zip.file("META-INF/container.xml");
 	if (!containerFile) throw new Error("readEpubMeta: missing META-INF/container.xml");
 	const opfPath = parseContainerXml(await containerFile.async("string"));
 	const opfFile = zip.file(opfPath);
 	if (!opfFile) throw new Error(`readEpubMeta: missing OPF at ${opfPath}`);
-	const { title, author } = parseOpf(await opfFile.async("string"), "");
-	return { title, author };
+	const { title, author, manifest, coverMeta } = parseOpf(await opfFile.async("string"), "");
+	const opfDir = opfPath.includes("/") ? opfPath.substring(0, opfPath.lastIndexOf("/") + 1) : "";
+	return { title, author, cover: await readCover(zip, opfDir, manifest, coverMeta) };
+}
+
+/** EPUB 3 `properties="cover-image"`, then EPUB 2 `<meta name="cover">` (an id,
+ *  or an href in some producers), then any image whose id or href says cover. */
+function findCoverItem(manifest: Record<string, EpubManifestItem>, coverMeta: string | null): EpubManifestItem | null {
+	const images = Object.values(manifest).filter((i) => i.mediaType.startsWith("image/"));
+	return images.find((i) => i.properties?.split(/\s+/).includes("cover-image"))
+		?? (coverMeta ? images.find((i) => i.id === coverMeta || i.href === safeDecodeURI(coverMeta)) : undefined)
+		?? images.find((i) => /cover/i.test(i.id) || /cover/i.test(i.href))
+		?? null;
+}
+
+async function readCover(
+	zip: JSZip,
+	opfDir: string,
+	manifest: Record<string, EpubManifestItem>,
+	coverMeta: string | null,
+): Promise<EpubMeta["cover"]> {
+	const item = findCoverItem(manifest, coverMeta);
+	if (!item) return null;
+	const file = zip.file(resolveRelativePath(opfDir + item.href));
+	if (!file) return null;
+	return { bytes: await file.async("uint8array"), mediaType: item.mediaType };
 }
 
 // ─── DRM detection ────────────────────────────────────────────────────────────
@@ -144,7 +231,6 @@ async function detectDrm(fs: EpubFS): Promise<string | null> {
 
 interface EpubFS {
 	readString(path: string): Promise<string>;
-	readBytes(path: string): Promise<Uint8Array>;
 	exists(path: string): Promise<boolean>;
 }
 
@@ -162,48 +248,54 @@ async function parseWithFS(fs: EpubFS): Promise<Omit<EpubBook, "zip">> {
 
 	// 2. OPF → spine + manifest + title
 	const opfXml = await fs.readString(opfPath);
-	const { title, spine, manifest } = parseOpf(opfXml, opfDir);
+	const { title, language, spine, manifest } = parseOpf(opfXml, opfDir);
 
 	// 3. nav.xhtml → ToC (fall back to toc.ncx)
 	const navItem = Object.values(manifest).find(i => i.properties === "nav");
 	let toc: EpubTocItem[] = [];
-	if (navItem && await fs.exists(opfDir + navItem.href)) {
+	let pageList: EpubTocItem[] = [];
+	const navRead = !!navItem && await fs.exists(opfDir + navItem.href);
+	if (navItem && navRead) {
 		const navXml = await fs.readString(opfDir + navItem.href);
 		toc = parseNav(navXml);
 		const navDir = navItem.href.includes("/")
 			? navItem.href.substring(0, navItem.href.lastIndexOf("/") + 1)
 			: "";
 		toc = resolveTocHrefs(toc, navDir);
-	} else {
+		pageList = resolveTocHrefs(parseNavPages(navXml), navDir);
+	}
+	if (!pageList.length) {
 		// Try toc.ncx
 		const ncxItem = Object.values(manifest).find(i => i.mediaType === "application/x-dtbncx+xml");
 		if (ncxItem && await fs.exists(opfDir + ncxItem.href)) {
 			const ncxXml = await fs.readString(opfDir + ncxItem.href);
-			toc = parseNcx(ncxXml);
 			const ncxDir = ncxItem.href.includes("/")
 				? ncxItem.href.substring(0, ncxItem.href.lastIndexOf("/") + 1)
 				: "";
-			toc = resolveTocHrefs(toc, ncxDir);
+			if (!navRead) toc = resolveTocHrefs(parseNcx(ncxXml), ncxDir);
+			pageList = resolveTocHrefs(parseNcxPages(ncxXml), ncxDir);
+		}
+	}
+	if (!pageList.length) {
+		// Known by its media type: the file goes by several names.
+		const mapItem = Object.values(manifest).find(i => i.mediaType === "application/oebps-page-map+xml");
+		if (mapItem && await fs.exists(opfDir + mapItem.href)) {
+			const mapDir = mapItem.href.substring(0, mapItem.href.lastIndexOf("/") + 1);
+			pageList = resolveTocHrefs(parsePageMap(await fs.readString(opfDir + mapItem.href)), mapDir);
 		}
 	}
 	// If every chapter is nested under a single root wrapper entry (a common
 	// epub conversion artifact), hoist the children to avoid a redundant top
 	// item that adds no navigational value.
 	if (toc.length === 1 && toc[0].children.length > 0) toc = toc[0].children;
+	if (!tocReachesSpine(toc, spine)) toc = await headingToc(fs, opfDir, spine);
 
-	// 4. Pre-load images as blob URLs
-	const imageMap: Record<string, string> = {};
-	const blobUrls: string[] = [];
+	// 4. Index images
+	const images: Record<string, string> = {};
 	const imageItems = Object.values(manifest).filter(i => i.mediaType.startsWith("image/"));
 	await Promise.all(
 		imageItems.map(async (item) => {
-			const filePath = opfDir + item.href;
-			if (!await fs.exists(filePath)) return;
-			const bytes = await fs.readBytes(filePath);
-			const blob = new Blob([bytes.buffer as ArrayBuffer], { type: item.mediaType });
-			const url = URL.createObjectURL(blob);
-			imageMap[item.href] = url;
-			blobUrls.push(url);
+			if (await fs.exists(opfDir + item.href)) images[item.href] = item.mediaType;
 		})
 	);
 
@@ -221,7 +313,7 @@ async function parseWithFS(fs: EpubFS): Promise<Omit<EpubBook, "zip">> {
 	// 6. Pre-scan spine items for bibliography-style citations (e.g. "[78] Author...")
 	const citations = await parseCitationsFromSpine(fs, opfDir, spine);
 
-	return { title, spine, manifest, toc, imageMap, blobUrls, opfDir, cssCache, citations };
+	return { title, language, spine, manifest, toc, pageList, images, imageUrls: new Map(), opfDir, cssCache, citations };
 }
 
 /** Walk every spine item looking for paragraphs whose text begins with "[N] ".
@@ -238,6 +330,7 @@ async function parseCitationsFromSpine(fs: EpubFS, opfDir: string, spine: EpubMa
 		if (!await fs.exists(path)) continue;
 		let html: string;
 		try { html = await fs.readString(path); } catch { continue; }
+		item.size = html.length;
 		// Cheap pre-filter: only parse if the file contains anything resembling a citation
 		if (!/\[\d+\]/.test(html)) continue;
 		const doc = new DOMParser().parseFromString(html, 'text/html');
@@ -370,133 +463,225 @@ export function expandSelfClosingTags(html: string): string {
 	);
 }
 
+interface SpineMarkup {
+	html: string;
+	lang: string | null;
+}
+
+/** Finished chapter markup per book, so measuring, mounting and revisiting a
+ *  chapter parse and sanitise its source once instead of on every render. */
+const spineHtmlCache = new WeakMap<EpubBook, Map<number, Promise<SpineMarkup>>>();
+const chapterTargetCache = new WeakMap<EpubBook, Map<string, Set<string>>>();
+
+/** Marks an element a chapter-level ToC entry points at, so files holding several
+ *  chapters get a cap on each. */
+export const CHAPTER_TARGET_ATTR = "data-tmr-chapter";
+
+/** ToC fragments per spine href that start a chapter. Children that all share their
+ *  parent's file are sections of it; children spread across files are its chapters. */
+function chapterTargets(book: EpubBook): Map<string, Set<string>> {
+	const cached = chapterTargetCache.get(book);
+	if (cached) return cached;
+	const targets = new Map<string, Set<string>>();
+	const visit = (items: EpubTocItem[], parentPath: string | null): void => {
+		const sections = parentPath !== null && items.every((c) => c.href.split("#")[0] === parentPath);
+		for (const item of items) {
+			const [path, fragment] = item.href.split("#", 2);
+			if (fragment && !sections) {
+				const set = targets.get(path) ?? new Set<string>();
+				targets.set(path, set.add(fragment));
+			}
+			visit(item.children, path);
+		}
+	};
+	visit(book.toc, null);
+	chapterTargetCache.set(book, targets);
+	return targets;
+}
+
+const LANGUAGE_TAG = /^[a-z]{2,3}(?:-[a-z0-9]{1,8})*$/i;
+/** `und`, `mul` and `zxx` declare no single language: hyphenating by one would be a guess. */
+const NO_SINGLE_LANGUAGE = /^(?:und|mul|zxx)(?:-|$)/i;
+
+export function languageTag(raw: string | null | undefined): string | null {
+	const tag = raw?.trim().replace(/_/g, "-") ?? "";
+	return LANGUAGE_TAG.test(tag) && !NO_SINGLE_LANGUAGE.test(tag) ? tag : null;
+}
+
+const WORK_PER_FRAME_MS = 16;
+let lastYield = 0;
+
+/** Lets the window paint once a frame's worth of work has run since it last did. */
+export async function yieldToFrame(): Promise<void> {
+	if (performance.now() - lastYield < WORK_PER_FRAME_MS) return;
+	await new Promise<void>((r) => window.requestAnimationFrame(() => r()));
+	lastYield = performance.now();
+}
+
+/** False when `goOn` called it off between two of the chapter's files. */
 export async function renderSpineRange(
 	book: EpubBook,
 	startSpine: number,
 	endSpine: number,
 	container: HTMLElement,
-): Promise<void> {
+	goOn?: () => Promise<boolean>,
+): Promise<boolean> {
 	container.empty();
 
 	const start = Math.max(0, startSpine);
 	const end = Math.min(endSpine, book.spine.length - 1);
-	if (start > end) return;
+	if (start > end) return true;
+
+	let cache = spineHtmlCache.get(book);
+	if (!cache) {
+		cache = new Map<number, Promise<SpineMarkup>>();
+		spineHtmlCache.set(book, cache);
+	}
 
 	for (let i = start; i <= end; i++) {
-		const item = book.spine[i];
 		const wrapper = createDiv();
 		wrapper.className = "tmr-spine-item";
 		wrapper.dataset.spineIndex = String(i);
 		container.appendChild(wrapper);
 
-		const filePath = book.opfDir + item.href;
-		const raw = await book.zip.file(filePath)!.async("string");
-
-		const parser = new DOMParser();
-		const doc = parser.parseFromString(expandSelfClosingTags(raw), "text/html");
-		const body = doc.querySelector("body");
-		if (!body) continue;
-
-		// Extract epub CSS and apply layout properties as inline styles
-		const cssTexts = collectCssTexts(doc, item, book);
-		applyLayoutStyles(body, cssTexts);
-
-		// Strip stylesheets and scripts — our CSS provides visual styling
-		body.querySelectorAll("style, script, link[rel='stylesheet']").forEach(el => el.remove());
-
-		// Filter inline styles: keep layout properties, strip visual ones
-		filterInlineStyles(body);
-
-		// Strip active/dangerous content (event handlers, scripts, framing/active
-		// elements, javascript: URLs, remote resources) before these nodes go live
-		// via importNode below. The parsed doc is inert until then, so this is the
-		// race-free moment to sanitise untrusted epub HTML.
-		sanitizeEpubBody(body);
-
-		// De-linkify anchors that wrap block content (epub conversion artifacts)
-		const blockSel = "p, div, h1, h2, h3, h4, h5, h6, blockquote, ul, ol, table, section, figure";
-		body.querySelectorAll("a[href]").forEach(a => {
-			if (a.querySelector(blockSel)) a.removeAttribute("href");
-		});
-
-		// Import body children into the wrapper
+		let building = cache.get(i);
+		const fresh = !building;
+		if (!building) {
+			building = buildSpineItemHtml(book, i);
+			cache.set(i, building);
+			building.catch(() => cache.delete(i));
+		}
+		const markup = await building;
+		if (goOn) {
+			if (!(await goOn())) return false;
+		} else if (fresh) await yieldToFrame();
+		const lang = markup.lang ?? book.language;
+		if (lang) wrapper.lang = lang;
+		const body = new DOMParser().parseFromString(`<!DOCTYPE html><body>${markup.html}`, "text/html").body;
+		await attachImages(book, body);
 		Array.from(body.childNodes).forEach(node =>
 			wrapper.appendChild(document.importNode(node, true))
 		);
-
-		// Tag bibliography paragraphs with id="tmr-cite-N" before prefixing,
-		// so citation links resolve to them.
-		tagCitationTargets(wrapper, book.citations);
-
-		// Namespace ids to avoid collisions between spine items
-		const prefix = `s${i}-`;
-		wrapper.querySelectorAll("[id]").forEach(el => {
-			el.id = prefix + el.id;
-		});
-		// Fix same-document fragment links to use namespaced ids
-		wrapper.querySelectorAll("a[href^='#']").forEach(a => {
-			const href = a.getAttribute("href")!;
-			a.setAttribute("href", "#" + prefix + href.slice(1));
-		});
-		// Fix data-rid references (used for tooltip wiring)
-		wrapper.querySelectorAll("[data-rid]").forEach(el => {
-			(el as HTMLElement).dataset.rid = prefix + (el as HTMLElement).dataset.rid!;
-		});
-
-		// Fix image src to use pre-loaded blob URLs
-		const xhtmlDir = item.href.includes("/")
-			? item.href.substring(0, item.href.lastIndexOf("/") + 1)
-			: "";
-		rewriteImageRefs(wrapper, xhtmlDir, book);
-
-		// Wrap consecutive callout-tagged elements into unified .tmr-callout-group cards
-		wrapCalloutGroups(wrapper);
-
-		// Wrap [N] citation markers in body text with hoverable .tmr-citation spans
-		wrapCitations(wrapper, book.citations);
-
-		// Yield to the browser so Obsidian stays responsive
-		await new Promise<void>(r => window.requestAnimationFrame(() => r()));
 	}
+	return true;
 }
 
-/** Rewrite every image reference inside `root` to the pre-loaded blob URL.
+/** The chapter's sanitised, reader-ready markup. Every render parses this string,
+ *  first visit included, so the measured DOM and the mounted DOM are identical. */
+async function buildSpineItemHtml(book: EpubBook, i: number): Promise<SpineMarkup> {
+	const item = book.spine[i];
+	const wrapper = createDiv();
+
+	const filePath = book.opfDir + item.href;
+	const raw = await book.zip.file(filePath)!.async("string");
+
+	const parser = new DOMParser();
+	const doc = parser.parseFromString(expandSelfClosingTags(raw), "text/html");
+	const body = doc.querySelector("body");
+	if (!body) return { html: "", lang: null };
+
+	const root = doc.documentElement;
+	const lang = languageTag(root.getAttribute("lang") || root.getAttribute("xml:lang")
+		|| body.getAttribute("lang") || body.getAttribute("xml:lang"));
+	body.querySelectorAll("[xml\\:lang]:not([lang])").forEach((el) => {
+		const tag = languageTag(el.getAttribute("xml:lang"));
+		if (tag) el.setAttribute("lang", tag);
+	});
+
+	// Only the source's own inline styles can be visual, so they are filtered before
+	// the layout properties below reach nearly every element.
+	filterInlineStyles(body);
+
+	// Extract epub CSS and apply layout properties as inline styles
+	const cssTexts = collectCssTexts(doc, item, book);
+	applyLayoutStyles(body, cssTexts);
+
+	// Strip stylesheets and scripts — our CSS provides visual styling
+	body.querySelectorAll("style, script, link[rel='stylesheet']").forEach(el => el.remove());
+
+	containHangingIndents(body);
+
+	// Strip active/dangerous content (event handlers, scripts, framing/active
+	// elements, javascript: URLs, remote resources) before these nodes go live
+	// via importNode below. The parsed doc is inert until then, so this is the
+	// race-free moment to sanitise untrusted epub HTML.
+	sanitizeEpubBody(body);
+
+	// De-linkify anchors that wrap block content (epub conversion artifacts)
+	const blockSel = "p, div, h1, h2, h3, h4, h5, h6, blockquote, ul, ol, table, section, figure";
+	body.querySelectorAll("a[href]").forEach(a => {
+		if (a.querySelector(blockSel)) a.removeAttribute("href");
+	});
+
+	// Before the import: Chromium never frees a live, detached <img> whose src
+	// changes, nor the chapter around it.
+	const xhtmlDir = item.href.includes("/")
+		? item.href.substring(0, item.href.lastIndexOf("/") + 1)
+		: "";
+	rewriteImageRefs(body, xhtmlDir, book);
+
+	// Import body children into the wrapper
+	Array.from(body.childNodes).forEach(node =>
+		wrapper.appendChild(document.importNode(node, true))
+	);
+
+	// Tag bibliography paragraphs with id="tmr-cite-N" before prefixing,
+	// so citation links resolve to them.
+	tagCitationTargets(wrapper, book.citations);
+
+	for (const fragment of chapterTargets(book).get(item.href) ?? []) {
+		wrapper.querySelector<HTMLElement>(`[id="${CSS.escape(fragment)}"]`)?.setAttribute(CHAPTER_TARGET_ATTR, "");
+	}
+
+	// Namespace ids to avoid collisions between spine items
+	const prefix = `s${i}-`;
+	wrapper.querySelectorAll("[id]").forEach(el => {
+		el.id = prefix + el.id;
+	});
+	// Fix same-document fragment links to use namespaced ids
+	wrapper.querySelectorAll("a[href^='#']").forEach(a => {
+		const href = a.getAttribute("href")!;
+		a.setAttribute("href", "#" + prefix + href.slice(1));
+	});
+	// Fix data-rid references (used for tooltip wiring)
+	wrapper.querySelectorAll("[data-rid]").forEach(el => {
+		(el as HTMLElement).dataset.rid = prefix + (el as HTMLElement).dataset.rid!;
+	});
+
+	// Wrap consecutive callout-tagged elements into unified .tmr-callout-group cards
+	wrapCalloutGroups(wrapper);
+
+	// Wrap [N] citation markers in body text with hoverable .tmr-citation spans
+	wrapCitations(wrapper, book.citations);
+
+	return { html: wrapper.innerHTML, lang };
+}
+
+/** Tag every image reference inside `root` with its manifest href (IMAGE_ATTR);
+ *  `attachImages` supplies the URL at draw time, so cached markup never holds one.
  *
  *  Handles three quirks that broke on non-flat epubs:
  *    - `..` / `.` segments in `src` (e.g. `../images/fig1.jpg` from a nested
  *      xhtml/ folder) — normalised via `resolveRelativePath`.
- *    - Percent-encoded filenames (spaces, unicode) — manifest stores raw hrefs,
- *      so we decode the src before lookup.
+ *    - Percent-encoded filenames (spaces, unicode) — `parseOpf` decodes manifest
+ *      hrefs into zip paths, so the src is decoded before lookup.
  *    - SVG `<image>` elements (common on cover pages and scholarly figures),
  *      which use `href` or the legacy `xlink:href` and are invisible to an
  *      `img` selector. */
 function rewriteImageRefs(root: ParentNode, xhtmlDir: string, book: EpubBook): void {
-	const tryLookup = (src: string | null): string | null => {
-		if (!src || src.startsWith("blob:") || src.startsWith("data:") || src.startsWith("http")) return null;
-		const decoded = safeDecodeURI(src);
-		const joined = resolveRelativePath(xhtmlDir + decoded);
-		return book.imageMap[joined]
-			?? book.imageMap[decoded]
-			?? book.imageMap[xhtmlDir + decoded]
-			?? book.imageMap[src]
-			?? null;
-	};
-
 	root.querySelectorAll("img").forEach((img) => {
-		const blobUrl = tryLookup(img.getAttribute("src"));
-		if (blobUrl) img.setAttribute("src", blobUrl);
+		const href = resolveImageHref(book, xhtmlDir, img.getAttribute("src"));
+		if (!href) return;
+		img.setAttribute(IMAGE_ATTR, href);
+		img.removeAttribute("src");
 	});
 
-	// SVG <image> — check `href` first, then the legacy `xlink:href` attribute.
 	root.querySelectorAll("image").forEach((el) => {
-		const href = el.getAttribute("href") ?? el.getAttributeNS("http://www.w3.org/1999/xlink", "href");
-		const blobUrl = tryLookup(href);
-		if (!blobUrl) return;
-		el.setAttribute("href", blobUrl);
-		// Also clear the xlink fallback so it doesn't race with a stale path.
-		if (el.hasAttributeNS("http://www.w3.org/1999/xlink", "href")) {
-			el.setAttributeNS("http://www.w3.org/1999/xlink", "href", blobUrl);
-		}
+		const href = resolveImageHref(book, xhtmlDir, el.getAttribute("href") ?? el.getAttributeNS(XLINK_NS, "href"));
+		if (!href) return;
+		el.setAttribute(IMAGE_ATTR, href);
+		el.removeAttribute("href");
+		el.removeAttributeNS(XLINK_NS, "href");
 	});
 }
 
@@ -508,7 +693,9 @@ async function getPreviewDocument(book: EpubBook, path: string): Promise<Documen
 	}
 
 	let pending = cache.get(path);
-	if (!pending) {
+	if (pending) {
+		cache.delete(path);
+	} else {
 		pending = (async () => {
 			try {
 				const raw = await readBookTextFile(book, path);
@@ -518,9 +705,12 @@ async function getPreviewDocument(book: EpubBook, path: string): Promise<Documen
 				return null;
 			}
 		})();
-		cache.set(path, pending);
 	}
-
+	cache.set(path, pending);
+	for (const oldest of cache.keys()) {
+		if (cache.size <= PREVIEW_DOC_CACHE_SIZE) break;
+		cache.delete(oldest);
+	}
 	return pending;
 }
 
@@ -539,8 +729,8 @@ function buildImagePreview(target: Element, path: string, book: EpubBook): EpubL
 	const xhtmlDir = path.includes("/")
 		? path.substring(0, path.lastIndexOf("/") + 1)
 		: "";
-	const blobUrl = lookupImageBlobUrl(book, xhtmlDir, img.getAttribute("src"));
-	if (!blobUrl) return null;
+	const imageHref = resolveImageHref(book, xhtmlDir, img.getAttribute("src"));
+	if (!imageHref) return null;
 
 	const caption = normalizePreviewText(
 		block.querySelector("figcaption, .caption, p")?.textContent ?? ""
@@ -548,7 +738,7 @@ function buildImagePreview(target: Element, path: string, book: EpubBook): EpubL
 	const previewCaption = caption ? truncatePreviewText(caption) : undefined;
 	return {
 		kind: "image",
-		imageSrc: blobUrl,
+		imageHref,
 		caption: previewCaption,
 	};
 }
@@ -618,15 +808,11 @@ function hasNoteishAttrs(el: Element): boolean {
 	return NOTEISH_ATTR_RE.test(bits.join(" "));
 }
 
-function lookupImageBlobUrl(book: EpubBook, xhtmlDir: string, src: string | null): string | null {
+function resolveImageHref(book: EpubBook, xhtmlDir: string, src: string | null): string | null {
 	if (!src || src.startsWith("blob:") || src.startsWith("data:") || src.startsWith("http")) return null;
 	const decoded = safeDecodeURI(src);
 	const joined = resolveRelativePath(xhtmlDir + decoded);
-	return book.imageMap[joined]
-		?? book.imageMap[decoded]
-		?? book.imageMap[xhtmlDir + decoded]
-		?? book.imageMap[src]
-		?? null;
+	return [joined, decoded, xhtmlDir + decoded, src].find((href) => href in book.images) ?? null;
 }
 
 function normalizePreviewText(text: string): string {
@@ -663,7 +849,7 @@ function collectCssTexts(doc: Document, item: EpubManifestItem, book: EpubBook):
 	doc.querySelectorAll('head link[rel="stylesheet"]').forEach(link => {
 		const href = link.getAttribute("href");
 		if (!href) return;
-		const resolved = resolveRelativePath(xhtmlDir + href);
+		const resolved = resolveRelativePath(xhtmlDir + safeDecodeURI(href));
 		const cssText = book.cssCache[resolved];
 		if (cssText) cssTexts.push(cssText);
 	});
@@ -721,6 +907,71 @@ function hasCalloutIndicators(style: CSSStyleDeclaration): boolean {
 	return false;
 }
 
+/** The screen-reader-only pattern: taken out of flow and clipped to nothing.
+ *  Only its width survives the visual-property strip, so left alone it renders
+ *  as a 1px-wide column of text, one character per line. */
+function isVisuallyHidden(style: CSSStyleDeclaration): boolean {
+	const position = style.getPropertyValue('position');
+	if (position !== 'absolute' && position !== 'fixed') return false;
+	const tiny = (v: string) => /^(0|1)(px)?$/.test(v.trim());
+	return !!style.getPropertyValue('clip') || !!style.getPropertyValue('clip-path')
+		|| (tiny(style.getPropertyValue('width')) && tiny(style.getPropertyValue('height')));
+}
+
+interface LayoutRule {
+	selector: string;
+	props: [string, string][];
+	callout: boolean;
+	srOnly: boolean;
+}
+
+/** Compiled layout rules per stylesheet text. Chapters of one book share their
+ *  stylesheets, so the CSS is parsed once per book rather than once per chapter. */
+const layoutRuleCache = new Map<string, LayoutRule[]>();
+const LAYOUT_RULE_CACHE_MAX = 8;
+
+function compileLayoutRules(allCss: string): LayoutRule[] {
+	const cached = layoutRuleCache.get(allCss);
+	if (cached) return cached;
+
+	const rules: LayoutRule[] = [];
+	let sheet: CSSStyleSheet | null = null;
+	try {
+		sheet = new CSSStyleSheet();
+		// @import is not supported in constructable stylesheets — strip it
+		sheet.replaceSync(allCss.replace(/@import\s+[^;]+;/g, ''));
+	} catch {
+		sheet = null; // CSS parse error — skip gracefully
+	}
+
+	for (const rule of sheet ? Array.from(sheet.cssRules) : []) {
+		if (!(rule instanceof CSSStyleRule)) continue;
+
+		const props: [string, string][] = [];
+		for (const prop of LAYOUT_PROPS) {
+			const value = rule.style.getPropertyValue(prop);
+			if (!value) continue;
+			// Skip viewport-relative values (vh, vw, vmin, vmax) — these are
+			// designed for fixed-page epub layouts and break our reflow model
+			// by making elements fill the viewport, inflating column counts.
+			if (/\d+(vh|vw|vmin|vmax)/.test(value)) continue;
+			props.push([prop, value]);
+		}
+
+		const callout = hasCalloutIndicators(rule.style);
+		const srOnly = isVisuallyHidden(rule.style);
+		if (props.length === 0 && !callout && !srOnly) continue;
+		rules.push({ selector: rule.selectorText, props, callout, srOnly });
+	}
+
+	if (layoutRuleCache.size >= LAYOUT_RULE_CACHE_MAX) {
+		const oldest = layoutRuleCache.keys().next().value;
+		if (oldest !== undefined) layoutRuleCache.delete(oldest);
+	}
+	layoutRuleCache.set(allCss, rules);
+	return rules;
+}
+
 /**
  * Parse epub CSS via constructable stylesheets (CSSOM) and apply layout
  * properties as inline styles on matching elements.  This preserves
@@ -733,37 +984,10 @@ function hasCalloutIndicators(style: CSSStyleDeclaration): boolean {
 function applyLayoutStyles(body: Element, cssTexts: string[]): void {
 	if (cssTexts.length === 0) return;
 
-	const allCss = cssTexts.join("\n");
-
-	let sheet: CSSStyleSheet;
-	try {
-		sheet = new CSSStyleSheet();
-		// @import is not supported in constructable stylesheets — strip it
-		sheet.replaceSync(allCss.replace(/@import\s+[^;]+;/g, ''));
-	} catch {
-		return; // CSS parse error — skip gracefully
-	}
-
-	for (const rule of Array.from(sheet.cssRules)) {
-		if (!(rule instanceof CSSStyleRule)) continue;
-
-		const propsToApply: [string, string][] = [];
-		for (const prop of LAYOUT_PROPS) {
-			const value = rule.style.getPropertyValue(prop);
-			if (!value) continue;
-			// Skip viewport-relative values (vh, vw, vmin, vmax) — these are
-			// designed for fixed-page epub layouts and break our reflow model
-			// by making elements fill the viewport, inflating column counts.
-			if (/\d+(vh|vw|vmin|vmax)/.test(value)) continue;
-			propsToApply.push([prop, value]);
-		}
-
-		const callout = hasCalloutIndicators(rule.style);
-		if (propsToApply.length === 0 && !callout) continue;
-
+	for (const { selector, props, callout, srOnly } of compileLayoutRules(cssTexts.join("\n"))) {
 		try {
-			body.querySelectorAll(rule.selectorText).forEach(el => {
-				for (const [prop, value] of propsToApply) {
+			body.querySelectorAll(selector).forEach(el => {
+				for (const [prop, value] of props) {
 					// Don't override existing inline styles (higher CSS precedence)
 					if (!(el as HTMLElement).style.getPropertyValue(prop)) {
 						(el as HTMLElement).style.setProperty(prop, value);
@@ -772,6 +996,7 @@ function applyLayoutStyles(body: Element, cssTexts: string[]): void {
 				if (callout && CALLOUT_ELIGIBLE_TAGS.has(el.tagName)) {
 					el.setAttribute('data-epub-callout', '');
 				}
+				if (srOnly) el.setAttribute('data-epub-sr-only', '');
 			});
 		} catch {
 			// Invalid selector for querySelectorAll (pseudo-elements, etc.) — skip
@@ -928,6 +1153,19 @@ function filterInlineStyles(body: Element): void {
 	});
 }
 
+/** A negative text-indent deeper than the block's left inset pushes the first
+ *  line out of its column, and Chromium repaints the whole multicol strip on
+ *  every page turn while any fragment overflows. Widen the inset to fit. */
+function containHangingIndents(body: Element): void {
+	body.querySelectorAll<HTMLElement>("[style*='text-indent']").forEach(el => {
+		const indent = el.style.textIndent.trim();
+		if (!indent.startsWith("-")) return;
+		const margin = el.style.marginLeft || "0px";
+		const padding = el.style.paddingLeft || "0px";
+		el.style.marginLeft = `max(${margin}, calc(-1 * (${indent}) - (${padding})))`;
+	});
+}
+
 /** Block remote (off-device) resource URLs. Legitimate epub assets are in-zip
  *  relative paths (rewritten to blob: URLs after import), so any absolute or
  *  protocol-relative URL on a resource-loading attribute is external — a
@@ -1017,8 +1255,10 @@ function parseContainerXml(xml: string): string {
 function parseOpf(xml: string, _opfDir: string): {
 	title: string;
 	author: string;
+	language: string | null;
 	spine: EpubManifestItem[];
 	manifest: Record<string, EpubManifestItem>;
+	coverMeta: string | null;
 } {
 	// Same guard as container.xml. A damaged OPF is worse than a damaged
 	// container: nothing here throws on missing elements, so it would open as an
@@ -1028,13 +1268,14 @@ function parseOpf(xml: string, _opfDir: string): {
 	const title = doc.querySelector("metadata > title, metadata *|title")?.textContent?.trim() ?? "Untitled";
 	// First dc:creator only; multi-author handling deferred.
 	const author = doc.querySelector("metadata > creator, metadata *|creator")?.textContent?.trim() ?? "";
+	const language = languageTag(doc.querySelector("metadata > language, metadata *|language")?.textContent);
 
 	const manifest: Record<string, EpubManifestItem> = {};
 	doc.querySelectorAll("manifest > item").forEach((el) => {
 		const id = el.getAttribute("id") ?? "";
 		manifest[id] = {
 			id,
-			href: el.getAttribute("href") ?? "",
+			href: safeDecodeURI(el.getAttribute("href") ?? ""),
 			mediaType: el.getAttribute("media-type") ?? "",
 			properties: el.getAttribute("properties") ?? undefined,
 		};
@@ -1046,7 +1287,26 @@ function parseOpf(xml: string, _opfDir: string): {
 		if (manifest[idref]) spine.push(manifest[idref]);
 	});
 
-	return { title, author, spine, manifest };
+	const coverMeta = doc.querySelector('metadata > meta[name="cover"], metadata *|meta[name="cover"]')?.getAttribute("content") ?? null;
+
+	return { title, author, language, spine, manifest, coverMeta };
+}
+
+function tocReachesSpine(toc: EpubTocItem[], spine: EpubManifestItem[]): boolean {
+	const hrefs = new Set(spine.map((item) => item.href));
+	const reaches = (items: EpubTocItem[]): boolean =>
+		items.some((item) => hrefs.has(item.href.split("#", 1)[0]) || reaches(item.children));
+	return reaches(toc);
+}
+
+/** A ToC for books without a usable one: an entry per spine item, named by its first heading. */
+async function headingToc(fs: EpubFS, opfDir: string, spine: EpubManifestItem[]): Promise<EpubTocItem[]> {
+	return Promise.all(spine.map(async (item, i) => {
+		const raw = await fs.readString(opfDir + item.href).catch(() => "");
+		const heading = /<h[1-3]\b[^>]*>([\s\S]*?)<\/h[1-3]>/i.exec(raw)?.[1] ?? "";
+		const label = new DOMParser().parseFromString(heading, "text/html").body.textContent?.replace(/\s+/g, " ").trim();
+		return { label: label || `Section ${i + 1}`, href: item.href, children: [] };
+	}));
 }
 
 function parseNav(xml: string): EpubTocItem[] {
@@ -1063,6 +1323,28 @@ function parseNcx(xml: string): EpubTocItem[] {
 	const navMap = doc.querySelector("navMap");
 	if (!navMap) return [];
 	return parseNcxPoints(navMap);
+}
+
+function parseNavPages(xml: string): EpubTocItem[] {
+	const doc = new DOMParser().parseFromString(xml, "application/xhtml+xml");
+	const list = doc.querySelector('nav[epub\\:type="page-list"], nav[*|type="page-list"], nav[role="doc-pagelist"]');
+	return Array.from(list?.querySelectorAll("a[href]") ?? [])
+		.map((a) => ({ label: a.textContent?.trim() ?? "", href: a.getAttribute("href") ?? "", children: [] }));
+}
+
+function parseNcxPages(xml: string): EpubTocItem[] {
+	const doc = new DOMParser().parseFromString(xml, "application/xml");
+	return Array.from(doc.querySelectorAll("pageList > pageTarget")).map((target) => ({
+		label: target.querySelector("navLabel > text")?.textContent?.trim() || (target.getAttribute("value") ?? ""),
+		href: target.querySelector("content")?.getAttribute("src") ?? "",
+		children: [],
+	}));
+}
+
+function parsePageMap(xml: string): EpubTocItem[] {
+	const doc = new DOMParser().parseFromString(xml, "application/xml");
+	return Array.from(doc.querySelectorAll("page"))
+		.map((page) => ({ label: page.getAttribute("name") ?? "", href: page.getAttribute("href") ?? "", children: [] }));
 }
 
 function parseNcxPoints(parent: Element): EpubTocItem[] {
@@ -1105,7 +1387,7 @@ export function resolveRelativePath(path: string): string {
 function resolveTocHrefs(items: EpubTocItem[], baseDir: string): EpubTocItem[] {
 	return items.map(item => {
 		const [path, fragment] = item.href.split("#", 2);
-		const resolvedPath = path ? resolveRelativePath(baseDir + path) : "";
+		const resolvedPath = path ? resolveRelativePath(baseDir + safeDecodeURI(path)) : "";
 		const resolvedHref = fragment ? `${resolvedPath}#${fragment}` : resolvedPath;
 		return {
 			...item,

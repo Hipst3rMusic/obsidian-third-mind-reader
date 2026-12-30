@@ -11,7 +11,7 @@ export default defineConfig([
 	// esbuild.config.mjs above it.
 	// shims/ replaces third-party modules at build time, so it's CommonJS written
 	// against their APIs rather than plugin source the Obsidian rules apply to.
-	{ ignores: ["main.js", "node_modules/**", "esbuild.config.mjs", "scripts/**", "fonts/**", "shims/**"] },
+	{ ignores: ["main.js", "node_modules/**", "esbuild.config.mjs", "scripts/**", "fonts/**", "shims/**", "initials/**"] },
 	...obsidianmd.configs.recommended,
 	{
 		files: ["**/*.ts"],
@@ -30,13 +30,5 @@ export default defineConfig([
 				ignoreRegex: ["claude-haiku-4-5-20251001"],
 			}],
 		},
-	},
-	{
-		// Sole exception: injectBundledFonts() must attach a runtime <style>
-		// element because the @font-face data-URLs are compiled into main.js
-		// (esbuild dataurl loader) and can't live in styles.css. The plugin
-		// forbids inline eslint-disable for this rule, so it's scoped off here.
-		files: ["main.ts"],
-		rules: { "obsidianmd/no-forbidden-elements": "off" },
 	},
 ]);

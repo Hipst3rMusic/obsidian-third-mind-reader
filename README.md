@@ -1,8 +1,20 @@
 # Third Mind Reader
 
-![Third Mind Reader running on a laptop, tablet and phone](assets/cover.png)
+<p align="center">
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/hero.png">
+  <img src="assets/hero.webp" alt="Third Mind Reader on a tablet, a laptop and a phone: the Library, a drawn chapter initial, search, a highlight and an AI conversation">
+</picture>
+</p>
 
-An opinionated EPUB & PDF reader for Obsidian. Books open as tabs like anything else in your vault, designed to be minimal and unobtrusive to ensure the reading experience stays front and centre, and every highlight you make is written straight into a plain markdown note just like any other note in your vault.
+<p align="center">
+  <a href="https://community.obsidian.md/plugins/third-mind-reader"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fobsidianmd%2Fobsidian-releases%2FHEAD%2Fcommunity-plugin-stats.json&amp;query=%24%5B%22third-mind-reader%22%5D.downloads&amp;label=Downloads&amp;labelColor=353535&amp;color=568175&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZTFkZWUwIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI%2BPHBhdGggZD0iTTEyIDE1VjNNNyAxMGw1IDUgNS01TTIxIDE1djRhMiAyIDAgMCAxLTIgMkg1YTIgMiAwIDAgMS0yLTJ2LTQiLz48L3N2Zz4%3D" alt="Downloads"></a>
+  <a href="https://github.com/Hipst3rMusic/obsidian-third-mind-reader"><img src="https://img.shields.io/github/stars/Hipst3rMusic/obsidian-third-mind-reader?style=flat&amp;label=Stars&amp;labelColor=353535&amp;color=568175&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZTFkZWUwIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI%2BPHBhdGggZD0ibTEyIDIgMy4xIDYuMyA2LjkgMS01IDQuOSAxLjIgNi44LTYuMi0zLjJMNS44IDIxIDcgMTQuMiAyIDkuM2w2LjktMXoiLz48L3N2Zz4%3D" alt="Stars"></a>
+</p>
+
+<p align="center">
+An opinionated E-book &amp; PDF reader for Obsidian. Books open as tabs like anything else in your vault, designed to be minimal and unobtrusive to ensure the reading experience stays front and centre, and every highlight you make is written straight into a plain markdown note just like any other note in your vault.
+</p>
 
 > **How this was built:** the code here is largely AI-generated and directed by me — [see below](#how-this-was-built).
 
@@ -23,11 +35,16 @@ Everything follows my design system; I'm a designer by trade, and spent a lot of
 
 ## Reading
 
-![A book open as a two-page spread in the reader](assets/01a-hero-spread-dark.png)
+![A book open as a two-page spread, its chapter opening with a drawn initial](assets/reader-spread.png)
 
 A two-page spread or a single page, depending on the window size you prefer. It's got all the standard bells & whistles: chapter navigation, table-of-contents panel, in-book search across the whole book, a live progress bar, and per-book position memory so you come back where you left. Body text follows Obsidian's own text size, but you can override this in the settings. Any images you click on open in Obsidian's native image viewer, where you can zoom in on the small print.
 
-Chapters open with a drawn initial, from fifteen ornamental families. By default each open draws a new one; you can keep one per book, settle on a single style, or switch back to a plain drop cap in the settings. The real letter stays in the text, so highlights and search never notice.
+Chapters open with a drawn initial, from fifteen ornamental styles. By default, each open draws a new one; you can keep one per book, choose a single style, or switch back to a plain drop cap in the settings. The real letter stays in the text, so highlights and search work as usual.
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/initials.png">
+  <img src="assets/initials.webp" alt="Opening a book from the Library: the first chapter appears and its initial grows into place">
+</picture>
 
 FB2 books (`.fb2` and `.fbz`) open just like EPUBs. The source file is never modified.
 
@@ -35,7 +52,10 @@ FB2 books (`.fb2` and `.fbz`) open just like EPUBs. The source file is never mod
 
 Select any text and a small toolbar appears. The name derives from the medieval scholarly practice of _glossing_; of annotating manuscripts between the lines and in the margins. This interaction is the heart of the whole thing, and the reason I built this reader.
 
-![The Gloss toolbar open over a selected passage](assets/03a-glossbar.png)
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/gloss.png">
+  <img src="assets/gloss.webp" alt="Selecting a passage raises the Gloss toolbar; choosing Emphasise opens a note, a [[link]] is typed with suggestions, and the highlight settles">
+</picture>
 
 What the toolbar offers depends on whether you've set up an AI provider. With one, there are five modes:
 
@@ -49,15 +69,20 @@ What the toolbar offers depends on whether you've set up an AI provider. With on
 
 **If you don't want AI anywhere near your reading, you don't have to have it.** AI is off until you add a provider, and with it off the reader runs in Lite mode: the toolbar offers Emphasise alone, and the annotations pane drops its conversation tab. You get a clean highlighter and a notes file, and the plugin doesn't bother you about any AI stuff. Add a provider and the other four modes appear.
 
+These modes are only the defaults. In Settings → Glossbar you can rename them, edit their prompts, hide the ones you don't use, and add your own with its own prompt, icon and colour. Five fit on the bar at once.
+
 You can type `[[` while annotating and get the same file suggestions you'd get anywhere else in Obsidian, which makes connecting a passage to something already in your vault about as frictionless as it gets. Easy breezy.
 
 ## Companion notes
 
-One note per book, created on your first annotation and filed in an Annotations folder inside your Library, or wherever you point it in settings. It has frontmatter, tags, and a wikilink back to the source file. The plugin finds each note by that link rather than by its name, so you can rename or move a note without it losing track of its book.
+One note per book, created on your first annotation and filed in an Annotations folder inside your Library (or wherever you point it in settings). It has frontmatter, tags, and a wikilink back to the source file. The plugin finds each note by that link rather than by its name, so you can rename or move a note without it losing track of its book. You can choose what new notes are called, too.
 
-Annotations sit under a heading for their chapter, in book order. Each one is a colour-coded callout carrying the quote, your note, and if you used an AI mode, the full exchange written out verbatim with each reply headed by the provider that wrote it. Callouts start collapsed or expanded, your choice, and a button in the note's header opens or closes them all at once.
+Annotations sit under a heading for their chapter, in book order. Each one is a colour-coded callout carrying the quote, your note, and if you used an AI mode, the full exchange written out verbatim with each reply headed by the provider that wrote it. Callouts start collapsed or expanded, your choice; and a button in the note's header opens or closes them all at once.
 
-![A book and its companion note side by side](assets/02-split-view.png)
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/companion.png">
+  <img src="assets/companion.webp" alt="A book beside its companion note: an annotation made in the book appears in the note as a callout under its chapter heading">
+</picture>
 
 They're first-class vault notes from the moment they exist, so your reading feeds the same graph as everything else you think about. Also, a fun side effect is that you can share your annotations with other readers who use the plugin and read the same book/file; all your annotations will appear for them just the same!
 
@@ -67,11 +92,14 @@ They're first-class vault notes from the moment they exist, so your reading feed
 
 A slide-in panel listing every highlight in the book, grouped by chapter. Click one to jump straight to it.
 
-![The annotations pane listing highlights by chapter](assets/04-highlights-pane.png)
+![The annotations pane listing highlights by chapter](assets/annotations-pane.png)
 
-Anything AI-bearing gets its own tab, where the conversation unfolds in place — pinned quote, chat, model picker.
+Anything AI gets its own tab, where the conversation unfolds in place; with the pinned quote, chat and model picker.
 
-![An AI conversation open beside the passage it came from](assets/05-ai-conversation.png)
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/conversation.png">
+  <img src="assets/conversation.webp" alt="Asking Explain about a passage: the question appears in the Conversations tab and a short reply streams in beside the source">
+</picture>
 
 **Local first.** Point it at Ollama or LM Studio and nothing ever leaves your machine. Cloud providers (Anthropic, OpenAI, Gemini, OpenRouter) work too if you'd rather, with your own key. Either way, the whole exchange goes to the companion note rather than being trapped in a chat window somewhere.
 
@@ -79,13 +107,13 @@ Anything AI-bearing gets its own tab, where the conversation unfolds in place �
 
 Mark any page. A bookmark is an annotation with no text range: so same annotation note, same list.
 
-![Setting a bookmark from the reader toolbar](assets/08b-bookmark-toggle.png)
+![A bookmarked page in the reader](assets/bookmark.png)
 
 ## PDFs
 
 The same Gloss toolbar works inside Obsidian's own PDF viewer. Annotations anchor as standard Obsidian PDF deep links, so they behave properly with graph, search, and other PDF plugins. PDFs show up in the Library alongside your books.
 
-Already highlighted a PDF in Preview or Acrobat? Run **Import highlights saved in this PDF**, or use the button in the PDF toolbar, and each highlight comes in as an annotation, its note included.
+Already highlighted a PDF in Preview or Acrobat? You can Import highlights by clicking them individually, or use the button in the PDF toolbar and all highlights come in as annotations, their notes included.
 
 ![The Gloss toolbar over a selection in a PDF](assets/09-pdf-gloss.png)
 
@@ -93,19 +121,28 @@ Already highlighted a PDF in Preview or Acrobat? Run **Import highlights saved i
 
 A shelf of every book and PDF in your Library folder, with covers, reading progress and annotation counts, current reads sorted to the top, and subfolders as collections. The first time you enable the plugin it asks where your library is: point it at a folder you already keep books in, or let it make one for you.
 
-![The Library shelf showing books with reading progress](assets/06-library-view.png)
+On desktop, Import books brings in single files or a whole folder, subfolders and all. Books exported from Apple Books work too, even though they arrive unzipped.
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/library.png">
+  <img src="assets/library.webp" alt="The Library shelf: covers, reading progress and annotation counts">
+</picture>
 
 ## Mobile
 
-The full reader on phones and tablets. Tap the edges to turn pages, tap the middle for controls, everything sized for touch.
+There's a full reader for phones and tablets. Tap the edges to turn pages, tap the middle for controls, everything sized for touch. On phones, pages turn vertically by default: swipe up and the next whole page glides in. If you prefer turning sideways, switch it in **Settings → Appearance → Page turns**.
 
-![The reader on a phone](assets/mobile-reader.png)
+No line gets cut in half, and a selection can carry on past the end of the page. The line under the page shows the page number; bring up the controls and it shows how much of the chapter is left, in scrolls or in minutes at your own pace. This is also customisable in the settings.
+
+![Three phones: a chapter opening with a drawn initial, a page with the controls and progress bar showing, and the Gloss toolbar over a selection](assets/mobile-reader.png)
 
 Tablets get an experience close to the desktop one; phones get a layout built for them.
 
-![The reader on a tablet](assets/tablet-reader.png)
+![A two-page spread on a tablet, its chapter opening with a drawn initial](assets/tablet-reader.png)
 
 If you'd rather keep inference local but read on your phone, turn on deferred AI: your questions are saved into the companion note as you read, and answered automatically by your local model the next time that book opens on desktop.
+
+![Three phones: writing a gloss note, the annotations pane, and a conversation](assets/mobile-annotations.png)
 
 ## Install
 
@@ -125,16 +162,17 @@ A cheat sheet — **"How to use the reader"** — opens the first time you open 
 | `h` | Highlights & annotations pane |
 | `b` | Create or remove a bookmark |
 | `s` | Search in book |
-| `1`–`5` | Gloss mode (while text is selected) |
+| `1`–`5` | Gloss options, in the order they appear on the bar (while text is selected) |
 | `Esc` | Close a panel, or dismiss the Gloss toolbar |
 
-On mobile, tap the left or right edge to turn the page and the middle to reveal the controls.
+On mobile, tap the left or right edge to turn the page and the middle to reveal the controls. On phones, you can also swipe up or down to turn it.
 
 ## Requirements & disclosures
 
-- **Desktop and mobile.** Phones and tablets are fully supported, though Android has seen less testing than iOS — reports welcome. Importing books from outside the vault is desktop-only (it uses Node/Electron APIs mobile doesn't have); books already in your vault open anywhere.
+- **Desktop and mobile.** Phones and tablets are fully supported, though Android has seen less testing than iOS; reports welcome. Importing books from outside the vault is desktop-only (it uses Node/Electron APIs mobile doesn't have). Books already in your vault open anywhere.
 - **DRM-free books only.** Encrypted EPUBs (Adobe DRM, Readium LCP) are detected and refused with an explanation rather than opening as garbage. This won't change; LCP decryption needs a certified licensee key an open-source plugin has nowhere to keep. Font-obfuscated books (common in InDesign exports) are unaffected and open normally.
 - **Network use is optional.** AI features send the text you select plus your prompt to the provider you configure. **No network request is made unless you actively use an AI feature.** No telemetry, no ads.
+- **Streaming replies.** Replies from an OpenAI-compatible server (LM Studio, Ollama, OpenRouter, Groq) stream in through one `fetch` call, because Obsidian's `requestUrl` waits for the whole reply. If the server refuses it, the reply comes through `requestUrl` instead. Anthropic, OpenAI and Gemini always use `requestUrl`.
 - **API keys.** Cloud providers need your own key, entered in settings and held in Obsidian's encrypted secret storage. Local models need none of course.
 - **Your data.** Annotations are written to companion notes in your vault. The source EPUB is never touched.
 - **Signed releases.** Since 1.1.0, each release is built by GitHub Actions from this repository and signed. Check a download with `gh attestation verify main.js -R Hipst3rMusic/obsidian-third-mind-reader`.
@@ -144,7 +182,7 @@ On mobile, tap the left or right edge to turn the page and the middle to reveal 
 
 The code in this repository is largely AI-generated. I directed it: architecture, specs, review, and a lot of testing and fine tuning. I wrote very little of the TypeScript by hand.
 
-What I authored is the part I'm actually qualified for — the product and system design, the interactions, the reading experience, and the design language underneath it. Most features started as a written spec before any code existed, and the visual system predates the plugin entirely. So while the implementation is generated, **the decisions are mine, as is the responsibility.**
+What I did author is the part I'm actually qualified for: the product and system design, the interactions, the reading experience, and the design language underneath it. Most features started as a written spec before any code existed, and the visual system predates the plugin entirely. So while the implementation is generated, **the decisions are mine, as is the responsibility.**
 
 I'm saying this up front because you should know it before installing something, and in the spirit of FOSS you should know how a thing was made.
 

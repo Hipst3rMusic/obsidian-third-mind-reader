@@ -25,7 +25,10 @@ interface HeadingRegion {
 	end: number;
 }
 
-const OUR_CALLOUT_RE = /^>\s*\[!(?:exclaim|explain|examine|emphasise|enquiry|bookmark)\]/;
+/** The callout types annotations are written as, `tmr-…` being options people added. */
+export const CALLOUT_TYPES = "exclaim|explain|examine|emphasise|enquiry|tmr-[a-z0-9-]+";
+
+const OUR_CALLOUT_RE = new RegExp(`^>\\s*\\[!(?:${CALLOUT_TYPES}|bookmark)\\]`);
 const ANY_CALLOUT_RE = /^>\s*\[!/;
 const SECTION_HEADING_RE = /^##\s+(.+?)\s*$/;
 const REGION_BREAK_RE = /^#{1,2}\s/;
@@ -158,16 +161,19 @@ const BLANK_QUOTE_RE = /^>\s*$/;
 const NESTED_QUOTE_RE = /^>\s?>/;
 
 /** Give older callouts the blank lines new ones get: under the quote, or lazy
- *  continuation folds the next line into it, and between a prompt and its `AI:` reply. */
+ *  continuation folds the next line into it, between a prompt and its `AI:` reply,
+ *  and before a follow-up `User:` prompt. */
 function spaceCallouts(doc: string): string {
 	const out: string[] = [];
 	let ours = false;
 	let afterPrompt = false;
+	let inTurns = false;
 	for (const line of doc.split("\n")) {
 		const header = ANY_CALLOUT_RE.test(line);
 		if (header) {
 			ours = OUR_CALLOUT_RE.test(line);
 			afterPrompt = false;
+			inTurns = false;
 		} else if (!line.startsWith(">")) {
 			ours = false;
 		}
@@ -176,15 +182,16 @@ function spaceCallouts(doc: string): string {
 		const underQuote = NESTED_QUOTE_RE.test(prev) && !NESTED_QUOTE_RE.test(line) && !BLANK_QUOTE_RE.test(line)
 			&& !/^(<!--|—)/.test(text.trim());
 		const replyUnderPrompt = afterPrompt && text.startsWith("AI:") && !BLANK_QUOTE_RE.test(prev);
-		if (ours && !header && (underQuote || replyUnderPrompt)) out.push(">");
-		if (ours && text.startsWith("User:")) afterPrompt = true;
-		else if (ours && text.startsWith("AI:")) afterPrompt = false;
+		const promptUnderReply = inTurns && text.startsWith("User:") && !BLANK_QUOTE_RE.test(prev);
+		if (ours && !header && (underQuote || replyUnderPrompt || promptUnderReply)) out.push(">");
+		if (ours && text.startsWith("User:")) afterPrompt = inTurns = true;
+		else if (ours && text.startsWith("AI:")) { afterPrompt = false; inTurns = true; }
 		out.push(line);
 	}
 	return out.join("\n");
 }
 
-const FOLD_RE =/^(>\s*\[!(?:exclaim|explain|examine|emphasise|enquiry|bookmark)\])([+-])/;
+const FOLD_RE = new RegExp(`^(>\\s*\\[!(?:${CALLOUT_TYPES}|bookmark)\\])([+-])`);
 
 /** Lines `[from, to)` of the `##` section containing `line`, or null outside one. */
 export function sectionRangeAt(doc: string, line: number): { from: number; to: number } | null {

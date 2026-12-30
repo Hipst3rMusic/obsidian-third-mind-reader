@@ -1,8 +1,10 @@
 /** PDF Gloss — the GlossBar annotation grammar on Obsidian's *native* PDF
  *  viewer. See `Feature Docs/PDF Gloss - Feature Spec.md`.
  *
- *  We never re-render a PDF and never patch native behaviour: this module only
- *  adds listeners and DOM on top of the viewer Obsidian already ships. The
+ *  We never patch native classes: this module adds listeners and DOM on top of
+ *  the viewer Obsidian already ships. The one exception is a highlight that was
+ *  imported from the file, whose native drawing and popup are switched off on
+ *  this viewer alone and restored on unload (`pdf-native.ts`). The
  *  anchor is Obsidian's own `#page=N&selection=a,b,c,d` deep-link format, so a
  *  TMR callout links back into the PDF for every other part of the app too.
  *
@@ -16,7 +18,8 @@ import { App, Component, Notice, Platform, TAbstractFile, TFile, View, loadPdfJs
 import {
 	ANCHOR_PREFIX_LEN,
 	AnnotationPreview,
-	GLOSS_AI_MODES,
+	annotationMode,
+	isAiMode,
 	GlossSurface,
 	type SavedHighlight,
 	applyGlossTheme,
@@ -39,7 +42,9 @@ import {
 	type HighlightsPaneSettings,
 } from "./highlights-pane";
 import { companionDocPath, findCompanionDoc } from "./library-scan";
-import type { NoteSection } from "./note-layout";
+import { insertCallout, type NoteSection } from "./note-layout";
+import { canvasMeasure, highlightAt, readPdfHighlights, sameHighlight, samePrefix, type ImportScan, type PdfSel } from "./pdf-import";
+import { ImportedHighlightHider, type HighlightedPdf } from "./pdf-native";
 
 // ─── Native viewer internals (undocumented; feature-detected before use) ─────
 
@@ -49,6 +54,10 @@ interface PdfTextLayer {
 
 interface PdfPageView {
 	textLayer?: PdfTextLayer;
+	viewport?: { convertToPdfPoint(x: number, y: number): number[] };
+	/** pdf.js's RenderingStates; 0 is a page not drawn yet. */
+	renderingState?: number;
+	reset?(keep: Record<string, boolean>): void;
 }
 
 interface PdfEventBus {
@@ -67,7 +76,7 @@ interface PdfViewerChild {
 	 *  no `container` of its own. */
 	pdfViewer: {
 		eventBus: PdfEventBus;
-		pdfViewer?: { container?: HTMLElement; pagesCount?: number; pdfDocument?: PdfDocument };
+		pdfViewer?: { container?: HTMLElement; pagesCount?: number; pdfDocument?: PdfDocument; update?(): void };
 	};
 	/** Four comma-separated ints over the page's text divs —
 	 *  `beginIndex,beginOffset,endIndex,endOffset`. Null when the current
@@ -78,10 +87,11 @@ interface PdfViewerChild {
 	applySubpath(subpath: string): void;
 	getPage(page: number): PdfPageView | null;
 	getMarkdownLink?(subpath: string, alias?: string): string;
+	renderAnnotationPopup?(annotation: { data?: { id?: string; subtype?: string } }): void;
 }
 
-/** The pdf.js document calls the outline needs. */
-interface PdfDocument {
+/** The pdf.js document calls the outline and the highlight import need. */
+interface PdfDocument extends HighlightedPdf {
 	getOutline(): Promise<PdfOutlineItem[] | null>;
 	getDestination(id: string): Promise<unknown[] | null>;
 	getPageIndex(ref: unknown): Promise<number>;
@@ -349,6 +359,9 @@ interface PendingSelection {
 	 *  rendered line, so the raw string is full of incidental newlines). */
 	text: string;
 	rect: DOMRect;
+	/** Set when the passage is a highlight the PDF carries, not a live selection.
+	 *  Nothing is imported until an option is submitted. */
+	native?: { note: string; followUntil: number };
 }
 
 export class PdfGlossController extends Component {
@@ -377,6 +390,11 @@ export class PdfGlossController extends Component {
 	 *  Distinguishing the two is what lets the first render trigger a load. */
 	private loadedPath: string | null | undefined = undefined;
 	private outline: Promise<OutlineEntry[]> | null = null;
+	private hider: ImportedHighlightHider | null = null;
+	/** Bumped by every press, so a slow highlight lookup can't raise the bar after
+	 *  the reader has moved on. */
+	private press = 0;
+	private heldPopup: (() => void) | null = null;
 	private onTextLayerRendered = (e: { pageNumber?: number }): void => {
 		// A rendered page proves the toolbar exists, which it may not have when the
 		// child was handed to us. Cheap to re-assert; a no-op once the button is up.
@@ -390,6 +408,7 @@ export class PdfGlossController extends Component {
 			return;
 		}
 		if (typeof e.pageNumber === "number") this.paintPage(e.pageNumber);
+		if (this.hider?.pdf !== this.child.pdfViewer?.pdfViewer?.pdfDocument) this.hideImportedNatives();
 	};
 
 	/** Debounce for the progress write below: `pagechanging` fires on every page
@@ -432,6 +451,7 @@ export class PdfGlossController extends Component {
 			// selections only in v1, so the tile is never built (spec decision 5).
 			onSubmit: (modeId, text) => this.persist(modeId, text),
 			onDismiss: () => this.dismiss(),
+			initialText: () => (this.editingNoteIdx === null ? oneLine(this.pending?.native?.note ?? "") : ""),
 		});
 		this.addChild(this.surface);
 		this.preview = new AnnotationPreview(this.settings, (idx) => this.beginAddNote(idx));
@@ -448,6 +468,7 @@ export class PdfGlossController extends Component {
 			this.registerDomEvent(this.child.containerEl, "mouseleave", () => this.preview?.hide());
 		}
 		this.registerDomEvent(document, "mousedown", (e: MouseEvent) => this.onDocMouseDown(e));
+		this.registerDomEvent(this.child.containerEl, "pointerdown", () => { this.heldPopup = null; }, true);
 		// Touch has no usable mouseup; the bar rises off a settled selection.
 		registerTouchSelectionRaise(this, this.surface, () => this.raiseForSelection());
 		// Second half of the touch two-step: a tap on the preview itself opens the
@@ -471,6 +492,7 @@ export class PdfGlossController extends Component {
 		const scroller = this.child.pdfViewer.pdfViewer?.container;
 		if (scroller) {
 			this.registerDomEvent(scroller, "scroll", () => {
+				if (this.followNativeHighlight()) return;
 				this.dismiss();
 				this.preview?.hide();
 			});
@@ -499,11 +521,14 @@ export class PdfGlossController extends Component {
 			void this.reloadHighlights();
 		}));
 
+		this.overrideNativePopup();
 		void this.reloadHighlights();
 	}
 
 	onunload(): void {
 		this.unloaded = true;
+		this.hider?.release();
+		this.hider = null;
 		// Obsidian nulls `pdfViewer` while tearing the view down, so this runs
 		// against a dead viewer whenever the view closes before the controller.
 		this.child.pdfViewer?.eventBus?.off?.("textlayerrendered", this.onTextLayerRendered);
@@ -516,7 +541,7 @@ export class PdfGlossController extends Component {
 		this.child.containerEl
 			.querySelectorAll(".tmr-highlights-panel, .tmr-highlights-backdrop")
 			.forEach((n) => n.remove());
-		this.child.toolbar?.toolbarRightEl?.querySelector(".tmr-pdf-pane-toggle")?.remove();
+		this.child.toolbar?.toolbarRightEl?.querySelectorAll(".tmr-pdf-pane-toggle, .tmr-pdf-import").forEach((el) => el.remove());
 		this.citationTipEl?.remove();
 		this.citationTipEl = null;
 		this.pending = null;
@@ -560,12 +585,21 @@ export class PdfGlossController extends Component {
 	ensureToolbarButton(): void {
 		const strip = this.child.toolbar?.toolbarRightEl;
 		if (!strip || strip.querySelector(".tmr-pdf-pane-toggle")) return;
+		strip.querySelectorAll(".tmr-pdf-import").forEach((el) => el.remove());
 		const btn = strip.createEl("button", { cls: "clickable-icon tmr-pdf-pane-toggle" });
 		setIcon(btn, "pencil-line");
 		setTooltip(btn, "Highlights & annotations");
 		this.registerDomEvent(btn, "click", (e: MouseEvent) => {
 			e.stopPropagation();
 			this.pane?.toggle();
+		});
+		const importBtn = createEl("button", { cls: "clickable-icon tmr-pdf-import" });
+		btn.before(importBtn);
+		setIcon(importBtn, "import");
+		setTooltip(importBtn, "Import this PDF's highlights");
+		this.registerDomEvent(importBtn, "click", (e: MouseEvent) => {
+			e.stopPropagation();
+			void this.importHighlights();
 		});
 	}
 
@@ -684,6 +718,9 @@ export class PdfGlossController extends Component {
 	private raiseForSelection(): void {
 		const sel = window.getSelection();
 		if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+			// The tap that raised this bar can also clear an old selection, which
+			// reaches here a beat later on touch.
+			if (this.pending?.native) return;
 			this.dismiss();
 			return;
 		}
@@ -719,13 +756,14 @@ export class PdfGlossController extends Component {
 		};
 		// No extend on this surface, so nothing holds the bar back.
 		if (quickHighlightOn(this.settings())) {
-			this.surface?.openInput("emphasise", this.pending.rect, true);
+			this.surface?.openQuickHighlight(this.pending.rect);
 		} else {
 			this.surface?.showBar(this.pending.rect);
 		}
 	}
 
 	private onDocMouseDown(e: MouseEvent): void {
+		this.press++;
 		if (!this.surface || (!this.surface.barVisible && !this.surface.inputOpen)) return;
 		// Shift-click extends the live selection (the browser handles the range
 		// growth); dismissing here would wipe it before it can extend.
@@ -753,7 +791,7 @@ export class PdfGlossController extends Component {
 				this.dismiss();
 			} else if (this.pane?.isOpen && this.isActiveView()) {
 				e.preventDefault();
-				this.pane.toggle();
+				if (!this.pane.closeNoteEditor()) this.pane.toggle();
 			}
 			return;
 		}
@@ -786,11 +824,17 @@ export class PdfGlossController extends Component {
 	 *  highlight opens the pane's Conversations tab and expands that card —
 	 *  EPUB parity. Non-AI highlights stay inert. */
 	private onClick(e: MouseEvent): void {
-		if (!this.pane || this.saved.length === 0) return;
-		const idx = hitTestHighlightRects(this.child.containerEl, e.clientX, e.clientY);
-		if (idx === -1) return;
+		if (!this.pane) return;
+		const idx = this.saved.length === 0 ? -1 : hitTestHighlightRects(this.child.containerEl, e.clientX, e.clientY);
+		if (idx === -1) {
+			this.onNativeHighlightClick(e);
+			return;
+		}
 		const saved = this.saved[idx];
-		if (!saved) return;
+		if (saved) this.activateHighlight(idx, saved, e);
+	}
+
+	private activateHighlight(idx: number, saved: SavedHighlight, e: MouseEvent): void {
 		// Touch has no hover, so the preview needs a tap of its own, and the pane
 		// sits behind a second tap — opening it on the first would hijack the read
 		// every time a thumb landed on an old highlight. Emphasise highlights get
@@ -809,12 +853,88 @@ export class PdfGlossController extends Component {
 		this.openConversationFor(idx, saved);
 	}
 
+	/** Obsidian's app.css sets `pointer-events: none` on pdf.js's annotation
+	 *  sections, so a highlight the file carries is found by position, not by click target. */
+	private onNativeHighlightClick(e: MouseEvent): void {
+		if (!(window.getSelection()?.isCollapsed ?? true) || !(e.target instanceof Node)) return;
+		const pageEl = pageElOf(e.target);
+		const page = parseInt(pageEl?.dataset.pageNumber ?? "", 10);
+		const viewport = Number.isFinite(page) ? this.child.getPage(page)?.viewport : undefined;
+		const pdf = this.child.pdfViewer.pdfViewer?.pdfDocument;
+		if (!pageEl || !viewport || !pdf) return;
+		const box = pageEl.getBoundingClientRect();
+		const [x, y] = viewport.convertToPdfPoint(e.clientX - box.left - pageEl.clientLeft, e.clientY - box.top - pageEl.clientTop);
+		const press = this.press;
+		void highlightAt(pdf, page, { x, y }).then((id) => {
+			if (!id) {
+				this.openHeldPopup();
+				return;
+			}
+			const imported = this.hider?.savedFor(id);
+			const idx = imported ? this.saved.indexOf(imported) : -1;
+			if (imported && idx !== -1) this.activateHighlight(idx, imported, e);
+			else if (this.settings().aiFeaturesEnabled) void this.glossNativeHighlight(page, id, e, press);
+			else void this.convertNativeHighlight(page, id, e);
+		});
+	}
+
+	/** Obsidian opens its popup from its own pointerup on `window`, ahead of the click,
+	 *  so nothing done in `onClick` can stop it. */
+	private overrideNativePopup(): void {
+		const child = this.child;
+		if (typeof child.renderAnnotationPopup !== "function") return;
+		const native = Object.getPrototypeOf(child) as PdfViewerChild;
+		child.renderAnnotationPopup = (annotation) => {
+			if (this.hider?.savedFor(annotation?.data?.id)) return;
+			const open = (): void => native.renderAnnotationPopup?.call(child, annotation);
+			// On a phone the popup is a full-width sheet that would cover the GlossBar.
+			if (Platform.isPhone && annotation?.data?.subtype === "Highlight" && this.settings().aiFeaturesEnabled) this.heldPopup = open;
+			else open();
+		};
+		this.register(() => { delete child.renderAnnotationPopup; });
+	}
+
+	private hideImportedNatives(): void {
+		const pdf = this.child.pdfViewer?.pdfViewer?.pdfDocument;
+		if (!pdf) return;
+		if (this.hider?.pdf !== pdf) {
+			this.hider?.release();
+			this.hider = new ImportedHighlightHider(pdf, (pages) => this.redrawPages(pages));
+		}
+		const drawn = this.pageEls()
+			.map((el) => parseInt(el.dataset.pageNumber ?? "", 10))
+			.filter((page) => Number.isFinite(page) && !!this.child.getPage(page)?.renderingState);
+		void this.hider.sync(this.saved, drawn);
+	}
+
+	/** `update()` on a page only rescales the canvas once zoom passes the pixel cap,
+	 *  so the page is reset. Its old canvas stays up until the new one is ready. */
+	private redrawPages(pages: number[]): void {
+		try {
+			for (const page of pages) {
+				const view = this.child.getPage(page);
+				if (!view?.renderingState) continue;
+				view.reset?.({
+					keepAnnotationLayer: true,
+					keepAnnotationEditorLayer: true,
+					keepXfaLayer: true,
+					keepTextLayer: true,
+					keepCanvasWrapper: true,
+				});
+			}
+			this.child.pdfViewer?.pdfViewer?.update?.();
+		} catch (err) {
+			// A closing view tears its viewer down before this controller unloads.
+			if (!this.unloaded) console.error("[ThirdMindReader] PDF page redraw failed", err);
+		}
+	}
+
 	/** Open the pane's Conversations tab on a highlight's card — EPUB parity.
 	 *  Non-AI highlights stay inert. Reached from a pointer click, and from the
 	 *  second tap of the touch two-step. */
 	private openConversationFor(idx: number, saved: SavedHighlight): void {
 		const pane = this.pane;
-		if (!pane || !GLOSS_AI_MODES.has(saved.mode)) return;
+		if (!pane || !isAiMode(saved.mode)) return;
 		// Bare-flagged callouts only appear in the list when the quick-settings
 		// toggle is on; expanding a card nobody can see would be a dead end.
 		if (pane.isBareFlagged(saved) && !this.settings().showBareFlaggedConversations) return;
@@ -870,6 +990,7 @@ export class PdfGlossController extends Component {
 		if (path !== this.loadedPath) this.outline = null;
 		this.loadedPath = path;
 		let parsed: SavedHighlight[] = [];
+		const keep = this.pane?.keepAwaiting();
 		const doc = this.companionDoc();
 		if (doc) {
 			try {
@@ -881,9 +1002,10 @@ export class PdfGlossController extends Component {
 		// The read is async — the leaf may have closed underneath us, in which
 		// case `onunload` already cleared the overlays and must stay cleared.
 		if (this.unloaded) return;
-		this.saved = parsed;
+		this.saved = keep?.(parsed) ?? parsed;
 		this.preview?.hide();
 		this.repaintAll();
+		this.hideImportedNatives();
 		this.pane?.refreshCompanionDocButton();
 		this.pane?.renderActivePane();
 	}
@@ -941,13 +1063,9 @@ export class PdfGlossController extends Component {
 			const sel = saved.pdfSel;
 			if (!sel) continue;
 			// A replaced PDF keeps the same indices but different text underneath.
-			// Detecting that is the whole job of the stored prefix — mark and skip
+			// Detecting that is the whole job of the stored prefix — skip
 			// rather than confidently highlighting the wrong passage.
-			if (!prefixStillMatches(divs, sel, saved.prefix)) {
-				saved.pdfOrphaned = true;
-				continue;
-			}
-			saved.pdfOrphaned = false;
+			if (!samePrefix(selectionTextFromDivs(divs, sel), saved.prefix)) continue;
 			const range = buildRangeFromTextDivs(divs, sel);
 			if (!range) continue;
 			// The open conversation's source passage stays visually pinned for the
@@ -996,6 +1114,159 @@ export class PdfGlossController extends Component {
 		return (page) => outlineSection(entries, page);
 	}
 
+	private buildPdfCallout(file: TFile, page: number, sel: PdfSel, text: string, modeId: string, userText: string, createdAt: number): string {
+		const selStr = sel.join(",");
+		const subpath = `#page=${page}&selection=${selStr}`;
+		const alias = `p.${page}`;
+		// Native deep link: jump-to-annotation works from the graph, from
+		// search, from a phone with TMR absent. Interop, not data — TMR
+		// itself resolves through the anchor comment below.
+		let sourceLink = `[[${file.path}${subpath}|${alias}]]`;
+		try {
+			sourceLink = this.child.getMarkdownLink?.(subpath, alias) ?? sourceLink;
+		} catch {
+			// Fall back to the hand-built wikilink.
+		}
+
+		const prefix = encodeURIComponent(text.slice(0, ANCHOR_PREFIX_LEN));
+		// PDF pages don't reflow, so `pdfSel` is stable for the life of the
+		// document build; `prefix` is the drift check for a *replaced* file.
+		const anchor = `<!-- tmr-anchor pdfPage:${page} pdfSel:${selStr} prefix:"${prefix}" at:${createdAt} -->`;
+
+		return buildCallout({
+			modeId,
+			header: calloutHeader(text, alias),
+			anchor,
+			quote: text,
+			userText,
+			sourceLink,
+			expanded: this.settings().annotationsExpanded,
+		});
+	}
+
+	async importHighlights(): Promise<void> {
+		const result = await this.importFromPdf();
+		if (!result) return;
+		const { written, skipped, unmatched } = result;
+		new Notice([
+			written > 0 ? `Imported ${written} highlight${written === 1 ? "" : "s"}` : "No new highlights to import",
+			skipped > 0 ? `${skipped} already imported` : "",
+			unmatched > 0 ? `${unmatched} not matched to text` : "",
+		].filter(Boolean).join(" · "));
+	}
+
+	private async convertNativeHighlight(page: number, id: string, e: MouseEvent): Promise<void> {
+		const result = await this.importFromPdf({ page, id });
+		const found = result?.found[0];
+		if (!result || !found) {
+			if (result) new Notice("Third Mind Reader: no text under this highlight to save");
+			return;
+		}
+		const key = found.sel.join(",");
+		const idx = this.saved.findIndex((h) => h.pdfPage === page && h.pdfSel?.join(",") === key);
+		const saved = this.saved[idx];
+		if (!saved) return;
+		if (Platform.isMobile) this.preview?.showFor(idx, saved, e.clientX, e.clientY);
+		else if (!saved.userText.trim()) this.beginAddNote(idx, new DOMRect(e.clientX, e.clientY, 0, 0));
+	}
+
+	/** Raise the GlossBar over a highlight the PDF carries. Dismissing it leaves the
+	 *  highlight as it was; submitting an option is what imports it. */
+	private async glossNativeHighlight(page: number, id: string, e: MouseEvent, press: number): Promise<void> {
+		const pdf = this.child.pdfViewer.pdfViewer?.pdfDocument;
+		if (!pdf) return;
+		const scan = await this.scanPdf(pdf, { page, id });
+		if (this.unloaded || press !== this.press) return;
+		const found = scan?.found[0];
+		if (!found) {
+			this.openHeldPopup();
+			if (scan) new Notice("Third Mind Reader: no text under this highlight to save");
+			return;
+		}
+		const idx = this.saved.findIndex((h) => h.pdfPage === page && !!h.pdfSel && sameHighlight(h.pdfSel, found.sel) && samePrefix(found.text, h.prefix));
+		if (idx !== -1) {
+			this.activateHighlight(idx, this.saved[idx], e);
+			return;
+		}
+		this.dismiss();
+		const rect = this.selectionRect(page, found.sel) ?? new DOMRect(e.clientX, e.clientY, 0, 0);
+		this.pending = {
+			page, sel: found.sel, text: found.text, rect,
+			native: { note: found.note, followUntil: performance.now() + POPUP_SCROLL_MS },
+		};
+		this.surface?.showBar(rect);
+	}
+
+	private openHeldPopup(): void {
+		const open = this.heldPopup;
+		this.heldPopup = null;
+		open?.();
+	}
+
+	private selectionRect(page: number, sel: PdfSel): DOMRect | null {
+		const divs = this.child.getPage(page)?.textLayer?.highlighter?.textDivs ?? [];
+		const rect = buildRangeFromTextDivs(divs, sel)?.getBoundingClientRect();
+		return rect?.width ? rect : null;
+	}
+
+	/** Obsidian scrolls its own popup into view when a highlight sits low on the
+	 *  screen. The bar rides that scroll instead of closing on it. */
+	private followNativeHighlight(): boolean {
+		const pending = this.pending;
+		if (!pending?.native || performance.now() > pending.native.followUntil) return false;
+		pending.rect = this.selectionRect(pending.page, pending.sel) ?? pending.rect;
+		if (this.surface?.barVisible) this.surface.showBar(pending.rect);
+		return true;
+	}
+
+	private async scanPdf(pdf: PdfDocument, only?: { page: number; id: string }): Promise<ImportScan | null> {
+		try {
+			return await readPdfHighlights(pdf, canvasMeasure, only);
+		} catch (err) {
+			console.error("[ThirdMindReader] PDF highlight import failed", err);
+			new Notice("Third Mind Reader: couldn't read this PDF's highlights");
+			return null;
+		}
+	}
+
+	private async importFromPdf(only?: { page: number; id: string }): Promise<(ImportScan & { written: number; skipped: number }) | null> {
+		const file = this.child.file;
+		const pdf = this.child.pdfViewer.pdfViewer?.pdfDocument;
+		if (!file || !pdf) return null;
+		const scan = await this.scanPdf(pdf, only);
+		if (!scan) return null;
+		await this.reloadHighlights();
+		const seen = new Set(this.saved.flatMap((h) => (h.pdfPage !== undefined && h.pdfSel ? [`${h.pdfPage}:${h.pdfSel.join(",")}`] : [])));
+		const fresh = scan.found.filter((h) => {
+			const key = `${h.page}:${h.sel.join(",")}`;
+			if (seen.has(key)) return false;
+			seen.add(key);
+			return true;
+		});
+		if (fresh.length > 0) {
+			this.persisting++;
+			try {
+				const doc = await ensureCompanionDoc(this.app, file, file.basename);
+				if (!doc) return null;
+				const sectionFor = await this.noteSections();
+				const callouts = fresh.map((h) => ({
+					callout: this.buildPdfCallout(file, h.page, h.sel, h.text, "emphasise", h.note, Date.now()),
+					section: sectionFor(h.page),
+				}));
+				await this.app.vault.process(doc, (existing) =>
+					callouts.reduce((text, c) => insertCallout(text, c.callout, c.section), existing));
+			} catch (err) {
+				console.error("[ThirdMindReader] PDF highlight import failed", err);
+				new Notice("Third Mind Reader: failed to save imported highlights");
+				return null;
+			} finally {
+				this.persisting--;
+			}
+			await this.reloadHighlights();
+		}
+		return { ...scan, written: fresh.length, skipped: scan.found.length - fresh.length };
+	}
+
 	private async persist(modeId: string, userText: string): Promise<void> {
 		if (this.editingNoteIdx !== null) {
 			await this.pane?.commitNoteEdit(this.editingNoteIdx, userText);
@@ -1014,43 +1285,21 @@ export class PdfGlossController extends Component {
 			if (!doc) return;
 
 			const selStr = pending.sel.join(",");
-			const subpath = `#page=${pending.page}&selection=${selStr}`;
-			const alias = `p.${pending.page}`;
-			// Native deep link: jump-to-annotation works from the graph, from
-			// search, from a phone with TMR absent. Interop, not data — TMR
-			// itself resolves through the anchor comment below.
-			let sourceLink = `[[${file.path}${subpath}|${alias}]]`;
-			try {
-				sourceLink = this.child.getMarkdownLink?.(subpath, alias) ?? sourceLink;
-			} catch {
-				// Fall back to the hand-built wikilink.
-			}
-
-			const prefix = encodeURIComponent(pending.text.slice(0, ANCHOR_PREFIX_LEN));
-			// PDF pages don't reflow, so `pdfSel` is stable for the life of the
-			// document build; `prefix` is the drift check for a *replaced* file.
-			const anchor =
-				`<!-- tmr-anchor pdfPage:${pending.page} pdfSel:${selStr} prefix:"${prefix}" at:${Date.now()} -->`;
-
-			const callout = buildCallout({
-				modeId,
-				header: calloutHeader(pending.text, alias),
-				anchor,
-				quote: pending.text,
-				userText,
-				sourceLink,
-				expanded: this.settings().annotationsExpanded,
-			});
+			const createdAt = Date.now();
+			// The input holds one line; a note left as it was keeps its own line breaks.
+			const note = pending.native?.note;
+			const text = note && userText === oneLine(note) ? note : userText;
+			const callout = this.buildPdfCallout(file, pending.page, pending.sel, pending.text, modeId, text, createdAt);
 			const sectionFor = await this.noteSections();
 			await fileCallout(this.app, doc, callout, sectionFor(pending.page));
-			new Notice(`${modeId[0].toUpperCase()}${modeId.slice(1)} saved`);
+			new Notice(`${annotationMode(this.settings(), modeId).label} saved`);
 			// Paint it now rather than waiting on the vault `modify` event, which
 			// is debounced and would leave the new highlight invisible for a beat.
 			await this.reloadHighlights();
 			// AI modes land the reader in the chat surface straight away, then fire
 			// the first exchange into the now-open log so it streams like every follow-up.
-			const idx = this.saved.findIndex((h) => h.pdfPage === pending.page && h.pdfSel?.join(",") === selStr);
-			if (GLOSS_AI_MODES.has(modeId) && this.pane && idx !== -1) {
+			const idx = this.saved.findIndex((h) => h.createdAt === createdAt && h.pdfPage === pending.page && h.pdfSel?.join(",") === selStr);
+			if (isAiMode(modeId) && this.pane && idx !== -1) {
 				if (!this.pane.isOpen) this.pane.toggle();
 				this.pane.setTab("conversations");
 				this.pane.openConversation(idx);
@@ -1070,6 +1319,13 @@ export class PdfGlossController extends Component {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+
+/** Long enough for the smooth scroll Obsidian gives its own popup. */
+const POPUP_SCROLL_MS = 1000;
+
+function oneLine(text: string): string {
+	return text.replace(/\s+/g, " ").trim();
+}
 
 /** Resolve a character offset within a text div to a concrete `(node, offset)`
  *  DOM point. Usually the div holds one text node and this is trivial, but the
@@ -1124,29 +1380,6 @@ function selectionTextFromDivs(divs: HTMLElement[], sel: [number, number, number
 	let out = (divs[beginIndex].textContent ?? "").slice(beginOffset);
 	for (let i = beginIndex + 1; i < endIndex; i++) out += " " + (divs[i].textContent ?? "");
 	return out + " " + (divs[endIndex].textContent ?? "").slice(0, endOffset);
-}
-
-/** How many significant characters the drift check compares. Enough to catch a
- *  different document build, short enough that PDF text-extraction quirks
- *  (spacing, ligatures near the tail) don't cause false orphaning. */
-const DRIFT_CHECK_CHARS = 20;
-
-/** True when the text at the stored indices still starts the way it did when
- *  the annotation was written. Whitespace is stripped from both sides: PDF text
- *  layers space words by position, so incidental spacing shifts between builds
- *  are noise, not drift. An entry with no stored prefix (legacy) always passes. */
-function prefixStillMatches(
-	divs: HTMLElement[],
-	sel: [number, number, number, number],
-	prefix: string,
-): boolean {
-	if (!prefix) return true;
-	const strip = (s: string) => s.replace(/\s+/g, "").toLowerCase();
-	const actual = strip(selectionTextFromDivs(divs, sel));
-	const expected = strip(prefix);
-	if (!actual || !expected) return false;
-	const k = Math.min(DRIFT_CHECK_CHARS, actual.length, expected.length);
-	return actual.slice(0, k) === expected.slice(0, k);
 }
 
 /** The `.page` element a DOM node sits inside, or null. pdf.js stamps each with

@@ -1,9 +1,22 @@
-import { ItemView, WorkspaceLeaf, setIcon, setTooltip, Menu, Modal, Setting, App, TextComponent, Notice, Platform, sanitizeHTMLToDom } from "obsidian";
+import { Component, ItemView, WorkspaceLeaf, setIcon, setTooltip, Menu, Modal, Setting, App, TextComponent, Notice, Platform, sanitizeHTMLToDom } from "obsidian";
 import type ThirdMindReader from "./main";
+import { setNavbarAway } from "./native-chrome";
 import { LOGO_3C_SVG } from "./main";
+import { CAPITAL_CLASS, capitalLetter, capitalRenderer, paintCapitals } from "./initials";
+import { CAPITAL_CHOICES, CAPITAL_FAMILIES, CAPITAL_MODES, resolveCapitals, type CapitalChoice, type CapitalFamily } from "./initials-styles";
 import { scanLibrary, computeCollections, detectExplodedEpubs, libraryRootPath, type LibraryBook } from "./library-scan";
 
 export const LIBRARY_VIEW_TYPE = "tmr-library";
+
+export type LibraryCardStyle = "both" | "cover" | "title";
+export const LIBRARY_CARD_STYLES: Record<LibraryCardStyle, string> = {
+	both: "Cover and title",
+	cover: "Cover",
+	title: "Title",
+};
+
+/** Obsidian's own threshold for hiding the navbar in a note. */
+const NAV_SCROLL_MIN_PX = 4;
 
 /** Rotating subtitle greetings. Cosmetic — one is picked at random per mount. */
 const GREETINGS = [
@@ -59,6 +72,14 @@ export class LibraryView extends ItemView {
 	private stripEl: HTMLElement | null = null;
 	private nudgeEl: HTMLElement | null = null;
 	private bodyEl: HTMLElement | null = null;
+	/** Listeners on a region's DOM register here, so its next repaint releases them. */
+	private strip = this.addChild(new Component());
+	private nudge = this.addChild(new Component());
+	private body = this.addChild(new Component());
+	/** The shelf changed while the tab was hidden. */
+	private stale = false;
+	private shownObserver: ResizeObserver | null = null;
+	private navScroll: { el: HTMLElement; top: number } | null = null;
 	/** Tabs Group + its sliding active-indicator (the Conversations-pane pattern,
 	 *  positioned with JS because the Library has variable-width tabs). */
 	private tabsGroupEl: HTMLElement | null = null;
@@ -90,21 +111,54 @@ export class LibraryView extends ItemView {
 		// In 3C mode the Library's light/dark variant follows Obsidian's appearance
 		// (not the reader's tmrTheme), so re-apply when the user switches themes.
 		this.registerEvent(this.app.workspace.on("css-change", () => this.applyThemeClasses()));
+		if (Platform.isPhone) {
+			this.registerDomEvent(this.contentEl, "scroll", (e) => {
+				if (e.target === this.bodyEl) this.syncNavbarToScroll();
+			}, { capture: true, passive: true });
+			this.registerDomEvent(this.contentEl, "mousedown", () => setNavbarAway(false));
+			this.registerEvent(this.app.workspace.on("active-leaf-change", () => setNavbarAway(false)));
+		}
 		await this.render();
+		// A hidden tab has no size, so coming back into view is a resize.
+		this.shownObserver = new ResizeObserver(() => {
+			if (this.stale) void this.refresh();
+		});
+		this.shownObserver.observe(this.contentEl);
 	}
 
 	async onClose(): Promise<void> {
+		setNavbarAway(false);
 		this.tabResizeObserver?.disconnect();
 		this.tabResizeObserver = null;
+		this.shownObserver?.disconnect();
+		this.shownObserver = null;
 		if (this.tabIndicatorAnimTimer !== null) window.clearTimeout(this.tabIndicatorAnimTimer);
 		this.contentEl.empty();
 	}
 
+	/** Hides the navbar on the way down the shelf, as Obsidian does in a note. */
+	private syncNavbarToScroll(): void {
+		const el = this.bodyEl;
+		if (!el) return;
+		// Clamped, so the bounce at either end doesn't count as a change of direction.
+		const top = Math.max(0, Math.min(el.scrollTop, el.scrollHeight - el.clientHeight));
+		const last = this.navScroll;
+		// A repaint swaps the scroller and restores its position, which isn't the user scrolling.
+		if (last?.el !== el) {
+			this.navScroll = { el, top };
+			return;
+		}
+		if (top >= 1 && Math.abs(top - last.top) < NAV_SCROLL_MIN_PX) return;
+		setNavbarAway(top > last.top && document.body.hasClass("auto-full-screen"));
+		last.top = top;
+	}
+
 	/** Re-scan and re-render. Called after a per-book override is saved, and live
 	 *  from the plugin's vault create/delete/rename/modify handlers when `Library/`
-	 *  contents change (debounced there). */
+	 *  contents change (debounced there). A hidden tab waits until it is shown. */
 	async refresh(): Promise<void> {
-		await this.render();
+		this.stale = !this.contentEl.isShown();
+		if (!this.stale) await this.render();
 	}
 
 	/** Live, in-place update of a single card's progress (fill bar + label) — no
@@ -159,22 +213,25 @@ export class LibraryView extends ItemView {
 			root.removeClass("tmr-3c-mode");
 			root.removeAttribute("data-tmr-theme");
 		}
+		root.setAttribute("data-tmr-cards", this.plugin.settings.libraryCards);
 		this.sync3cToggle();
 	}
 
 	private async render(): Promise<void> {
 		const root = this.contentEl;
-		root.empty();
-		root.addClass("tmr-root", "tmr-library");
+		// Kept across refreshes: a hidden tab reads its scroll as 0, so only the same element remembers its place.
+		if (!this.bodyEl?.isConnected) {
+			root.empty();
+			root.addClass("tmr-root", "tmr-library");
+			this.buildHeader(root);
+
+			// Sticky strip above a scrolling body; nudge sits between them. These
+			// containers are repainted on state change without re-scanning.
+			this.stripEl = root.createDiv({ cls: "tmr-lib-strip" });
+			this.nudgeEl = root.createDiv({ cls: "tmr-lib-nudge-slot" });
+			this.bodyEl = root.createDiv({ cls: "tmr-lib-body" });
+		}
 		this.applyThemeClasses();
-
-		this.buildHeader(root);
-
-		// Sticky strip above a scrolling body; nudge sits between them. These
-		// containers are repainted on state change without re-scanning.
-		this.stripEl = root.createDiv({ cls: "tmr-lib-strip" });
-		this.nudgeEl = root.createDiv({ cls: "tmr-lib-nudge-slot" });
-		this.bodyEl = root.createDiv({ cls: "tmr-lib-body" });
 
 		// Header/strip paint synchronously above; the grid fills in once the scan
 		// resolves.
@@ -209,6 +266,11 @@ export class LibraryView extends ItemView {
 		this.paintBody();
 	}
 
+	private renew(region: Component): Component {
+		this.removeChild(region);
+		return this.addChild(new Component());
+	}
+
 	private buildHeader(root: HTMLElement): void {
 		const header = root.createDiv({ cls: "tmr-lib-header" });
 		header.createDiv({
@@ -227,6 +289,7 @@ export class LibraryView extends ItemView {
 	private paintStrip(): void {
 		const strip = this.stripEl;
 		if (!strip) return;
+		this.strip = this.renew(this.strip);
 		strip.empty();
 
 		const tabs = strip.createDiv({ cls: "tmr-lib-tabs" });
@@ -243,7 +306,7 @@ export class LibraryView extends ItemView {
 		this.tabResizeObserver = new ResizeObserver(() => this.positionTabIndicator(false));
 		this.tabResizeObserver.observe(tabs);
 
-		this.registerDomEvent(tabs, "wheel", (e: WheelEvent) => {
+		this.strip.registerDomEvent(tabs, "wheel", (e: WheelEvent) => {
 			if (tabs.scrollWidth <= tabs.clientWidth || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
 			e.preventDefault();
 			tabs.scrollLeft += e.deltaY;
@@ -254,7 +317,7 @@ export class LibraryView extends ItemView {
 		// opens, while 3C and Settings stay — see the mobile block in styles.css.
 		const addFolder = this.iconButton(strip, "folder-plus", "New collection");
 		addFolder.addClass("tmr-lib-add-btn");
-		this.registerDomEvent(addFolder, "click", () => this.promptAddFolder());
+		this.strip.registerDomEvent(addFolder, "click", () => this.promptAddFolder());
 
 		strip.createDiv({ cls: "tmr-lib-strip-spacer" });
 
@@ -265,7 +328,7 @@ export class LibraryView extends ItemView {
 		// Import lives in settings, so this opens the settings tab — hence the gear
 		// icon (per the updated DLS); the action is still "import a book".
 		const addBook = this.iconButton(strip, "settings", "Settings");
-		this.registerDomEvent(addBook, "click", () => this.openSettings());
+		this.strip.registerDomEvent(addBook, "click", () => this.openSettings());
 
 		this.positionTabIndicator(false);
 	}
@@ -293,20 +356,20 @@ export class LibraryView extends ItemView {
 		setTooltip(clear, "Close search");
 
 		// Collapsed: a click anywhere on the icon box opens it.
-		this.registerDomEvent(wrap, "click", () => {
+		this.strip.registerDomEvent(wrap, "click", () => {
 			if (!this.searchOpen) this.openSearch();
 		});
-		this.registerDomEvent(input, "input", () => {
+		this.strip.registerDomEvent(input, "input", () => {
 			this.searchQuery = input.value;
 			this.paintBody(); // body only — keep the field focused mid-type
 		});
-		this.registerDomEvent(input, "keydown", (e: KeyboardEvent) => {
+		this.strip.registerDomEvent(input, "keydown", (e: KeyboardEvent) => {
 			if (e.key === "Escape") {
 				e.preventDefault();
 				this.collapseSearch();
 			}
 		});
-		this.registerDomEvent(clear, "click", (e: MouseEvent) => {
+		this.strip.registerDomEvent(clear, "click", (e: MouseEvent) => {
 			e.stopPropagation();
 			this.collapseSearch();
 		});
@@ -347,10 +410,10 @@ export class LibraryView extends ItemView {
 	}
 
 	private renderTab(container: HTMLElement, value: string, label: string): void {
-		const tab = container.createEl("button", { cls: "tmr-lib-tab", text: label });
+		const tab = container.createEl("button", { cls: "tmr-lib-tab", text: label, attr: { "data-label": label } });
 		tab.dataset.collection = value;
 		tab.toggleClass("tmr-lib-tab-active", this.activeCollection === value);
-		this.registerDomEvent(tab, "click", () => this.selectCollection(value));
+		this.strip.registerDomEvent(tab, "click", () => this.selectCollection(value));
 
 		// "Everything" is pinned leftmost; the rest are drag-reorderable.
 		if (value) this.wireTabDrag(tab, value);
@@ -358,21 +421,21 @@ export class LibraryView extends ItemView {
 
 	private wireTabDrag(tab: HTMLElement, value: string): void {
 		tab.draggable = true;
-		this.registerDomEvent(tab, "dragstart", (e: DragEvent) => {
+		this.strip.registerDomEvent(tab, "dragstart", (e: DragEvent) => {
 			e.dataTransfer?.setData("text/plain", value);
 			tab.addClass("tmr-lib-tab-dragging");
 		});
-		this.registerDomEvent(tab, "dragend", () => {
+		this.strip.registerDomEvent(tab, "dragend", () => {
 			tab.removeClass("tmr-lib-tab-dragging");
 			this.stripEl?.querySelectorAll(".tmr-lib-tab-dragover")
 				.forEach((t) => t.removeClass("tmr-lib-tab-dragover"));
 		});
-		this.registerDomEvent(tab, "dragover", (e: DragEvent) => {
+		this.strip.registerDomEvent(tab, "dragover", (e: DragEvent) => {
 			e.preventDefault();
 			tab.addClass("tmr-lib-tab-dragover");
 		});
-		this.registerDomEvent(tab, "dragleave", () => tab.removeClass("tmr-lib-tab-dragover"));
-		this.registerDomEvent(tab, "drop", (e: DragEvent) => {
+		this.strip.registerDomEvent(tab, "dragleave", () => tab.removeClass("tmr-lib-tab-dragover"));
+		this.strip.registerDomEvent(tab, "drop", (e: DragEvent) => {
 			e.preventDefault();
 			const from = e.dataTransfer?.getData("text/plain");
 			if (from) this.reorderCollection(from, value);
@@ -491,7 +554,7 @@ export class LibraryView extends ItemView {
 	private render3cToggle(strip: HTMLElement): void {
 		const btn = strip.createEl("button", { cls: "tmr-lib-icon-btn tmr-lib-3c-btn" });
 		btn.appendChild(sanitizeHTMLToDom(LOGO_3C_SVG));
-		this.registerDomEvent(btn, "click", async () => {
+		this.strip.registerDomEvent(btn, "click", async () => {
 			this.plugin.settings.tmrMode = this.plugin.settings.tmrMode === "3c" ? "obsidian" : "3c";
 			await this.plugin.saveSettings();
 		});
@@ -549,6 +612,7 @@ export class LibraryView extends ItemView {
 	private paintNudge(): void {
 		const slot = this.nudgeEl;
 		if (!slot) return;
+		this.nudge = this.renew(this.nudge);
 		slot.empty();
 		const n = this.explodedFolders.length;
 		if (n > 0) {
@@ -585,11 +649,11 @@ export class LibraryView extends ItemView {
 		const banner = slot.createDiv({ cls: "tmr-lib-nudge" });
 		banner.createSpan({ cls: "tmr-lib-nudge-text", text });
 		const cta = banner.createEl("button", { cls: "tmr-lib-nudge-cta", text: action });
-		this.registerDomEvent(cta, "click", onAction);
+		this.nudge.registerDomEvent(cta, "click", onAction);
 		const dismiss = banner.createEl("button", { cls: "tmr-lib-nudge-dismiss" });
 		setIcon(dismiss, "x");
 		setTooltip(dismiss, "Dismiss");
-		this.registerDomEvent(dismiss, "click", () => onDismiss(banner));
+		this.nudge.registerDomEvent(dismiss, "click", () => onDismiss(banner));
 	}
 
 	// ── Book grid ───────────────────────────────────────────────────────────
@@ -597,6 +661,7 @@ export class LibraryView extends ItemView {
 	private paintBody(): void {
 		const body = this.bodyEl;
 		if (!body) return;
+		this.body = this.renew(this.body);
 		body.empty();
 
 		if (this.books.length === 0) {
@@ -673,6 +738,9 @@ export class LibraryView extends ItemView {
 		card.dataset.path = book.path;
 		card.tabIndex = 0;
 
+		this.renderCover(card, book);
+		if (book.accent) card.style.setProperty("--tmr-card-accent", book.accent);
+
 		const head = card.createDiv({ cls: "tmr-lib-card-head" });
 		head.createDiv({ cls: "tmr-lib-card-title", text: book.title });
 		if (book.author) {
@@ -685,14 +753,14 @@ export class LibraryView extends ItemView {
 		const menuBtn = card.createEl("button", { cls: "tmr-lib-card-menu" });
 		setIcon(menuBtn, "ellipsis");
 		menuBtn.setAttribute("aria-label", "More options");
-		this.registerDomEvent(menuBtn, "click", (e: MouseEvent) => {
+		this.body.registerDomEvent(menuBtn, "click", (e: MouseEvent) => {
 			e.stopPropagation();
 			this.showCardMenu(e, book);
 			// Drop focus after a mouse click so the button doesn't stay revealed
 			// once the menu is dismissed (keyboard activation, detail 0, keeps it).
 			if (e.detail > 0) menuBtn.blur();
 		});
-		this.registerDomEvent(menuBtn, "keydown", (e: KeyboardEvent) => {
+		this.body.registerDomEvent(menuBtn, "keydown", (e: KeyboardEvent) => {
 			if (e.key === "Enter" || e.key === " ") e.stopPropagation();
 		});
 
@@ -722,17 +790,33 @@ export class LibraryView extends ItemView {
 		}
 
 		const open = () => void this.plugin.openBookInNewTab(book.path);
-		this.registerDomEvent(card, "click", open);
-		this.registerDomEvent(card, "keydown", (e: KeyboardEvent) => {
+		this.body.registerDomEvent(card, "click", open);
+		this.body.registerDomEvent(card, "keydown", (e: KeyboardEvent) => {
 			if (e.key === "Enter" || e.key === " ") {
 				e.preventDefault();
 				open();
 			}
 		});
-		this.registerDomEvent(card, "contextmenu", (e: MouseEvent) => {
+		this.body.registerDomEvent(card, "contextmenu", (e: MouseEvent) => {
 			e.preventDefault();
 			this.showCardMenu(e, book);
 		});
+	}
+
+	/** Books without a cover get a typeset plate, so a shelf of covers stays even. */
+	private renderCover(card: HTMLElement, book: LibraryBook): void {
+		const cover = card.createDiv({ cls: "tmr-lib-card-cover" });
+		cover.setAttribute("aria-hidden", "true");
+		if (book.cover) {
+			const img = cover.createEl("img", { attr: { src: book.cover, alt: "", draggable: "false" } });
+			img.decoding = "async";
+			return;
+		}
+		cover.addClass("tmr-lib-card-plate");
+		card.addClass("tmr-lib-card-has-plate");
+		cover.createDiv({ cls: "tmr-lib-card-plate-title", text: book.title });
+		if (book.kind === "pdf") cover.createDiv({ cls: "tmr-lib-card-format", text: "PDF" });
+		else if (book.author) cover.createDiv({ cls: "tmr-lib-card-plate-author", text: book.author });
 	}
 
 	/** Card right-click menu: open + edit details. */
@@ -756,6 +840,14 @@ export class LibraryView extends ItemView {
 					}).open();
 				})
 		);
+		if (book.kind !== "pdf") {
+			menu.addItem((item) =>
+				item
+					.setTitle("Chapter initials…")
+					.setIcon("type")
+					.onClick(() => new CapitalPickerModal(this.app, this.plugin, book).open())
+			);
+		}
 		menu.showAtMouseEvent(e);
 	}
 
@@ -786,14 +878,107 @@ export class LibraryView extends ItemView {
 		empty.createDiv({ cls: "tmr-lib-empty-title", text: "Your library is empty" });
 		const hint = empty.createDiv({ cls: "tmr-lib-empty-hint" });
 		hint.createSpan({
-			text: `Drag .epub and .pdf files into your ${libraryRootPath()} folder${Platform.isDesktopApp ? ", or" : "."}`,
+			text: `Drag .epub, .pdf or .fb2 files into your ${libraryRootPath()} folder${Platform.isDesktopApp ? ", or" : "."}`,
 		});
 		if (!Platform.isDesktopApp) return;
 		const importBtn = hint.createEl("button", {
 			cls: "tmr-lib-empty-import",
-			text: "Import from Apple Books",
+			text: "Import books",
 		});
-		this.registerDomEvent(importBtn, "click", () => this.openSettings());
+		this.body.registerDomEvent(importBtn, "click", () => this.openSettings());
+	}
+}
+
+export interface CapitalTile {
+	choice: CapitalChoice | null;
+	label: string;
+	family: CapitalFamily | null;
+	look?: "plain" | "muted";
+}
+
+export interface CapitalGrid {
+	el: HTMLElement;
+	select(...choices: (CapitalChoice | null)[]): void;
+}
+
+/** Tiles paint once laid out: a cap is sized from its own box. */
+export function renderCapitalGrid(parent: HTMLElement, plugin: ThirdMindReader, letter: string, tiles: CapitalTile[], onPick: (choice: CapitalChoice | null) => void, onConfirm?: () => void): CapitalGrid {
+	const grid = parent.createDiv({ cls: "tmr-capital-picker" });
+	const els: [CapitalChoice | null, HTMLElement][] = [];
+	for (const t of tiles) {
+		const el = grid.createEl("button", { cls: "tmr-capital-tile" });
+		els.push([t.choice, el]);
+		const preview = el.createDiv({ cls: "tmr-capital-tile-preview" });
+		el.createDiv({ cls: "tmr-capital-tile-label", text: t.label });
+		el.addEventListener("click", () => onPick(t.choice));
+		if (onConfirm) el.addEventListener("dblclick", onConfirm);
+		if (t.family) preview.createSpan({ cls: CAPITAL_CLASS, attr: { "data-letter": letter, "data-family": t.family.id } });
+		else preview.createSpan({ cls: `tmr-capital-tile-letter${t.look === "plain" ? " is-plain" : t.look === "muted" ? " is-muted" : ""}`, text: letter });
+	}
+	const settings = plugin.settings;
+	const mode = settings.tmrMode === "3c" ? "3c" : "theme";
+	const theme = mode === "3c" ? settings.tmrTheme : document.body.hasClass("theme-light") ? "light" : "dark";
+	const styleFor = (span: HTMLElement) => CAPITAL_FAMILIES.find((f) => f.id === span.dataset.family)?.styles[0] ?? null;
+	window.requestAnimationFrame(() => void paintCapitals(grid, { renderer: capitalRenderer(), styleFor, theme, mode, still: true }));
+	return {
+		el: grid,
+		select: (...choices) => {
+			for (const [c, el] of els) {
+				const on = choices.includes(c);
+				el.toggleClass("is-selected", on);
+				el.setAttribute("aria-pressed", String(on));
+			}
+		},
+	};
+}
+
+export class CapitalPickerModal extends Modal {
+	private selected: CapitalChoice | null;
+
+	constructor(app: App, private plugin: ThirdMindReader, private book: { path: string; title: string }) {
+		super(app);
+		this.selected = plugin.settings.capitalsByBook[book.path] ?? null;
+	}
+
+	onOpen(): void {
+		const { contentEl } = this;
+		this.modalEl.addClass("tmr-capital-modal");
+		this.setTitle("Chapter initials");
+		contentEl.createDiv({ cls: "setting-item-description", text: `The capital that opens each chapter of ${this.book.title}.` });
+		const settings = this.plugin.settings;
+		const letter = capitalLetter(this.book.title.replace(/^(the|an?)\s+/i, "")) ?? "A";
+		const mode = settings.capitalsMode;
+		const fallback = mode === "fresh" ? null : resolveCapitals(undefined, settings, this.book.path);
+		const named = mode === "one" ? CAPITAL_CHOICES[settings.chapterInitials] : CAPITAL_MODES[mode];
+		const grid = renderCapitalGrid(contentEl, this.plugin, letter, [
+			{ choice: null, label: `Default (${named})`, family: fallback?.family ?? null, look: !fallback ? "muted" : fallback.layout === "off" ? "plain" : undefined },
+			...CAPITAL_FAMILIES.map((family) => ({ choice: family.id, label: family.name, family })),
+			{ choice: "classic", label: CAPITAL_CHOICES.classic, family: null },
+			{ choice: "off", label: CAPITAL_CHOICES.off, family: null, look: "plain" as const },
+		], (choice) => {
+			this.selected = choice;
+			grid.select(choice);
+		}, () => void this.apply());
+		grid.select(this.selected);
+
+		new Setting(contentEl)
+			.addButton((b) => b.setButtonText("Cancel").onClick(() => this.close()))
+			.addButton((b) => b.setButtonText("Apply").setCta().onClick(() => void this.apply()));
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
+	}
+
+	private async apply(): Promise<void> {
+		const byBook = this.plugin.settings.capitalsByBook;
+		const before = byBook[this.book.path] ?? null;
+		if (this.selected === null) delete byBook[this.book.path];
+		else byBook[this.book.path] = this.selected;
+		this.close();
+		if (before === this.selected) return;
+		await this.plugin.saveSettings();
+		new Notice(`Chapter initials for ${this.book.title}: ${this.selected === null ? "default" : CAPITAL_CHOICES[this.selected] ?? this.selected}`);
 	}
 }
 

@@ -16,7 +16,8 @@ import {
 	setIcon,
 } from "obsidian";
 import { companionDocPath, findCompanionDoc } from "./library-scan";
-import { type NoteSection, insertCallout } from "./note-layout";
+import { CALLOUT_TYPES, type NoteSection, insertCallout } from "./note-layout";
+import { holdNativeChrome } from "./native-chrome";
 
 // ─── Modes ───────────────────────────────────────────────────────────────────
 
@@ -44,6 +45,107 @@ export const BOOKMARK_MODE = { id: "bookmark", label: "Bookmark", icon: "bookmar
  *  saved highlight's icon or label. GLOSS_MODES stays the tile list. */
 export const ANNOTATION_MODES = [...GLOSS_MODES, BOOKMARK_MODE];
 
+/** What someone has changed about a GlossBar option; anything absent keeps its default. */
+export interface GlossOption {
+	label?: string;
+	hidden?: boolean;
+	icon?: string;
+	/** An id from GLOSS_PALETTE. */
+	color?: string;
+	/** Return on an empty box does nothing. */
+	needsText?: boolean;
+}
+
+export interface GlossMode {
+	id: string;
+	label: string;
+	icon: string;
+}
+
+/** The Glossbar holds this many options, hidden ones aside: the phone bar has no room for a sixth. */
+export const GLOSSBAR_MAX = 5;
+
+/** Options people add are stored in notes under this prefix, so a note still reads
+ *  correctly on a device that doesn't have the option, or after it is removed. */
+const CUSTOM_PREFIX = "tmr-";
+
+export const isCustomMode = (id: string): boolean => id.startsWith(CUSTOM_PREFIX);
+
+export function customIds(settings: GlossHostSettings): string[] {
+	return Object.keys(settings.glossbar).filter((id) => /^tmr-[a-z0-9-]+$/.test(id));
+}
+
+/** The permanent id for a new option. Renaming never changes it. */
+export function newCustomId(settings: GlossHostSettings, label: string): string {
+	const slug = label.normalize("NFKD").toLowerCase()
+		.replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "custom";
+	let id = CUSTOM_PREFIX + slug;
+	for (let n = 2; settings.glossbar[id]; n++) id = `${CUSTOM_PREFIX}${slug}-${n}`;
+	return id;
+}
+
+/** Every annotation mode under its current name and icon, hidden ones included:
+ *  a hidden option's old highlights still have to be drawn and named. */
+export function annotationMode(settings: GlossHostSettings, id: string): GlossMode {
+	const slug = id.slice(CUSTOM_PREFIX.length).replace(/-/g, " ");
+	const base = ANNOTATION_MODES.find((m) => m.id === id)
+		?? { label: slug.charAt(0).toUpperCase() + slug.slice(1), icon: "sparkles" };
+	const own = settings.glossbar[id];
+	return { id, label: own?.label || base.label, icon: own?.icon || base.icon };
+}
+
+/** The GlossBar's tiles, in order. Emphasise can't be hidden: with AI off it is the whole bar. */
+export function barModes(settings: GlossHostSettings): GlossMode[] {
+	return [...GLOSS_MODES.map((m) => m.id), ...customIds(settings)]
+		.filter((id) => id === "emphasise" || !settings.glossbar[id]?.hidden)
+		.slice(0, GLOSSBAR_MAX)
+		.map((id) => annotationMode(settings, id));
+}
+
+/** Hipst3r colours no other option already wears. `line` replaces `fill` wherever the
+ *  colour is drawn as text, an icon or a highlight tint, where the darkest two vanish. */
+export const GLOSS_PALETTE: { id: string; name: string; fill: string; ink: string; line?: string }[] = [
+	{ id: "turquoise", name: "HipTurquoise", fill: "#6ea793", ink: "#263830" },
+	{ id: "zen", name: "HipZen", fill: "#8f996c", ink: "#2e3722" },
+	{ id: "prince", name: "HipPrince", fill: "#787268", ink: "#f1eff0" },
+	{ id: "femme", name: "HipFemme", fill: "#9a4f5f", ink: "#f1eff0" },
+	{ id: "purple", name: "HipPurple", fill: "#7e6984", ink: "#f1eff0" },
+	{ id: "sensei", name: "HipSensei", fill: "#473c53", ink: "#c8c5c8", line: "#948d9a" },
+	{ id: "ro", name: "HipRø", fill: "#2c3565", ink: "#c8c5c8", line: "#8589a4" },
+];
+
+const swatchOf = (option: GlossOption | undefined) => GLOSS_PALETTE.find((s) => s.id === option?.color);
+
+/** The colours and icons chosen in settings, as rules styles.css reads. Note callouts are
+ *  drawn by Obsidian, so a stylesheet is the only way to reach those. */
+export function glossbarCss(settings: GlossHostSettings): string {
+	const block = (selector: string, vars: Record<string, string | undefined>): string => {
+		const set = Object.entries(vars).filter(([, v]) => v).map(([k, v]) => `${k}: ${v};`);
+		return set.length ? `${selector} { ${set.join(" ")} }` : "";
+	};
+	const colours = (prefix: string, option: GlossOption | undefined): Record<string, string | undefined> => {
+		const swatch = swatchOf(option);
+		return { [prefix]: swatch?.line ?? swatch?.fill, [`${prefix}-fill`]: swatch?.fill, [`${prefix}-ink`]: swatch?.ink };
+	};
+	const enquiry = settings.glossbar.enquiry;
+	return [
+		block("body", { ...colours("--tmr-pick-enquiry", enquiry), "--tmr-pick-enquiry-icon": enquiry?.icon }),
+		...customIds(settings).flatMap((id) => [
+			block(`[data-gloss-mode="${id}"], [data-mode="${id}"], .callout[data-callout="${id}"]`, colours("--tmr-own", settings.glossbar[id])),
+			block(`.callout[data-callout="${id}"]`, { "--callout-icon": annotationMode(settings, id).icon }),
+		]),
+	].filter(Boolean).join("\n");
+}
+
+/** A mode's colour as text on a surface that carries no `data-gloss-mode`. */
+export function modeTextColour(settings: GlossHostSettings, id: string): string {
+	if (isCustomMode(id)) {
+		const swatch = swatchOf(settings.glossbar[id]);
+		return swatch?.line ?? swatch?.fill ?? "var(--tmr-c-enquiry)";
+	}
+	return `var(--tmr-c-${id === "exclaim" ? "exclaim-icon" : id})`;
+}
+
 /** Placeholder copy per gloss mode; exact phrasing from Feature Spec §Phase 2. */
 export const GLOSS_PLACEHOLDERS: Record<string, string> = {
 	emphasise: "your thought...",
@@ -56,7 +158,9 @@ export const GLOSS_PLACEHOLDERS: Record<string, string> = {
 /** Modes that get a `<!-- ai response pending -->` slot at submit time and
  *  that auto-fire an AI call immediately after the callout is written.
  *  Emphasise is never AI-bearing. */
-export const GLOSS_AI_MODES = new Set(["exclaim", "explain", "examine", "enquiry"]);
+const BUILT_IN_AI_MODES = new Set(["exclaim", "explain", "examine", "enquiry"]);
+
+export const isAiMode = (id: string): boolean => BUILT_IN_AI_MODES.has(id) || isCustomMode(id);
 
 export const ANCHOR_PREFIX_LEN = 48;
 
@@ -66,16 +170,18 @@ export interface GlossHostSettings {
 	tmrMode: "obsidian" | "3c";
 	tmrTheme: "light" | "dark";
 	aiFeaturesEnabled: boolean;
-	quickHighlight: { desktop: boolean; mobile: boolean };
+	quickHighlight: { desktop: boolean; touch: boolean };
 	/** New callouts are written unfolded (`[!mode]+`) rather than folded (`[!mode]-`). */
 	annotationsExpanded: boolean;
+	/** Changes to the GlossBar's options, keyed by mode id. */
+	glossbar: Partial<Record<string, GlossOption>>;
 }
 
 /** Lite mode only — with the AI tiles live there is a real choice to make. */
 export function quickHighlightOn(settings: GlossHostSettings): boolean {
 	if (settings.aiFeaturesEnabled) return false;
 	const quick = settings.quickHighlight;
-	return Platform.isMobile ? quick.mobile : quick.desktop;
+	return Platform.isMobile ? quick.touch : quick.desktop;
 }
 
 /** Stamp 3C mode + theme onto an element that lives outside `.tmr-root`.
@@ -103,6 +209,19 @@ export interface ConversationTurn {
 	content: string;
 	/** The provider name a reply is written under; absent on replies from before it was recorded. */
 	label?: string;
+}
+
+/** Add a user message to `turns`. An unanswered prompt (a failed or cancelled
+ *  exchange) absorbs it instead, so retries never stack `User:` lines. */
+export function appendUserTurn(turns: ConversationTurn[], text: string): void {
+	const last = turns[turns.length - 1];
+	if (last?.role !== "user") {
+		turns.push({ role: "user", content: text });
+		return;
+	}
+	const sent = new Set(last.content.split("\n").map((l) => l.trim()));
+	const fresh = text.split("\n").filter((l) => !sent.has(l.trim()));
+	if (fresh.length) last.content = `${last.content}\n${fresh.join("\n")}`;
 }
 
 /** A reply's header in the note. Colons are stripped because the parser splits the header at the first one. */
@@ -133,11 +252,6 @@ export interface SavedHighlight {
 	 *  (beginIndex, beginOffset, endIndex, endOffset) — the same tuple its
 	 *  `#page=N&selection=a,b,c,d` deep links use. */
 	pdfSel?: [number, number, number, number];
-	/** Transient (never persisted): set when the text at `pdfSel` no longer
-	 *  matches `prefix`, i.e. the PDF file was replaced with a different build.
-	 *  Such entries are skipped at paint time rather than highlighting the wrong
-	 *  passage — detection, not recovery. */
-	pdfOrphaned?: boolean;
 	/** User's annotation text (lines inside the callout after the anchor,
 	 *  excluding the source quote and any `<!-- ... -->` pending markers).
 	 *  Shown in the hover preview. */
@@ -182,10 +296,10 @@ export function parseSavedHighlights(md: string): SavedHighlight[] {
 	const result: SavedHighlight[] = [];
 	// `bookmark` carries no `chars:` field, which is what marks its anchor as
 	// rangeless; everything downstream already tolerates the absent offsets.
-	const modeRe = /^>\s*\[!(exclaim|explain|examine|emphasise|enquiry|bookmark)\]/;
+	const modeRe = new RegExp(`^>\\s*\\[!(${CALLOUT_TYPES}|bookmark)\\]`);
 	const anchorRe = /<!--\s*tmr-anchor\s+([^>]*?)-->/;
 	const fieldRe =
-		/(?<!\w)(spine|para|chars|prefix|endPara|endChars|pdfPage|pdfSel|at):(?:"((?:[^"\\]|\\.)*)"|(\S+))/g;
+		/\b(spine|para|chars|prefix|endPara|endChars|pdfPage|pdfSel|at):(?:"((?:[^"\\]|\\.)*)"|(\S+))/g;
 	const lines = md.split(/\r?\n/);
 
 	let pendingMode: string | null = null;
@@ -307,7 +421,12 @@ export function parseSavedHighlights(md: string): SavedHighlight[] {
 		// pending -->`) or at the end of the callout leaves a trailing newline
 		// the rewriter would re-emit as another blank line — trim so rewrites
 		// stay idempotent.
-		for (const t of turns) t.content = t.content.replace(/\n+$/, "");
+		const parsedTurns = turns.splice(0);
+		for (const t of parsedTurns) {
+			t.content = t.content.replace(/\n+$/, "");
+			if (t.role === "user") appendUserTurn(turns, t.content);
+			else turns.push(t);
+		}
 
 		// Prefer the first explicit user turn; the legacy bucket is the
 		// fallback for Phase 2 callouts.
@@ -409,7 +528,7 @@ export const AI_PENDING_KEY = "ai-pending";
 // book is not open, and two implementations of "find the callout" would be two
 // ways to silently rewrite the wrong one.
 
-/** The anchor-comment substrings that identify one saved highlight uniquely.
+/** The anchor-comment substrings that locate one saved highlight's passage.
  *  Two shapes, because the two sources anchor differently: an EPUB entry is
  *  `para:` (+ a `chars:` disambiguator when several marks share a paragraph),
  *  a PDF entry is `pdfPage:` + `pdfSel:`. Getting this wrong is silent — the
@@ -430,6 +549,11 @@ export function anchorTokens(saved: SavedHighlight): string[] {
 		: [`para:${saved.paraIdHint}`];
 }
 
+function anchorStamp(line: string): number | undefined {
+	const at = /\sat:(\d+)(?=\s)/.exec(line);
+	return at ? Number(at[1]) : undefined;
+}
+
 /** Locate a single callout in `lines` by its anchor comment. Returns the
  *  header line index (`> [!mode]`), the anchor comment line index, and the
  *  exclusive end index (first line past the callout body). Null when the
@@ -444,16 +568,17 @@ export function findCalloutBounds(
 	const tokens = anchorTokens(saved).map(
 		(t) => new RegExp(t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?=\\s)"),
 	);
-	let anchorIdx = -1;
-	for (let i = 0; i < lines.length; i++) {
-		const line = lines[i];
-		if (!tokens.every((t) => t.test(line))) continue;
-		if (/<!--\s*tmr-anchor/.test(line)) { anchorIdx = i; break; }
-	}
-	if (anchorIdx === -1) return null;
-
-	let startIdx = anchorIdx;
-	while (startIdx > 0 && !/^>\s*\[!/.test(lines[startIdx])) startIdx--;
+	const headerOf = (idx: number): number => {
+		while (idx > 0 && !/^>\s*\[!/.test(lines[idx])) idx--;
+		return idx;
+	};
+	// Annotations on the same words differ only by their stamp; notes from before
+	// 1.0.3 have none, so there the mode is all that tells two apart.
+	const matches = lines.flatMap((line, i) =>
+		/<!--\s*tmr-anchor/.test(line) && tokens.every((t) => t.test(line)) && anchorStamp(line) === saved.createdAt ? [i] : []);
+	const anchorIdx = matches.find((i) => lines[headerOf(i)].includes(`[!${saved.mode}]`)) ?? matches[0];
+	if (anchorIdx === undefined) return null;
+	const startIdx = headerOf(anchorIdx);
 
 	let endIdx = anchorIdx + 1;
 	while (endIdx < lines.length) {
@@ -497,7 +622,8 @@ export function rewriteCalloutBody(doc: string, saved: SavedHighlight): string {
 		// The parser only reads a labelled reply after a prompt and a blank line, so
 		// prompts lose blank lines of their own.
 		const labelled = turn.role === "assistant" && saved.turns[idx - 1]?.role === "user";
-		if (labelled && body[body.length - 1] !== ">") body.push(">");
+		const followUp = turn.role === "user" && idx > 0;
+		if ((labelled || followUp) && body[body.length - 1] !== ">") body.push(">");
 		const prefix = turn.role === "user" ? "User" : labelled ? replyLabel(turn) : "AI";
 		const content = turn.role === "user" ? turn.content.replace(/\n\s*\n/g, "\n") : turn.content;
 		const contentLines = content.split("\n");
@@ -513,7 +639,7 @@ export function rewriteCalloutBody(doc: string, saved: SavedHighlight): string {
 		body.push("> <!-- ai response pending -->");
 	} else if (saved.aiState === "error") {
 		body.push(">");
-		body.push(`> <!-- ai error: ${saved.aiError ?? "unknown"} -->`);
+		body.push(`> <!-- ai error: ${oneLineError(saved.aiError)} -->`);
 	}
 
 	return [
@@ -521,6 +647,14 @@ export function rewriteCalloutBody(doc: string, saved: SavedHighlight): string {
 		...body,
 		...lines.slice(endIdx),
 	].join("\n");
+}
+
+const ERROR_MAX = 200;
+
+/** The error marker is one callout line: a newline would end the callout and `-->` the comment. */
+function oneLineError(text: string | undefined): string {
+	const flat = (text ?? "").replace(/\s+/g, " ").replace(/-->/g, "->").trim() || "unknown";
+	return flat.length > ERROR_MAX ? `${flat.slice(0, ERROR_MAX).trimEnd()}…` : flat;
 }
 
 /** Assemble the callout body. Format-neutral: the caller supplies the header
@@ -548,7 +682,7 @@ export function buildCallout(opts: {
 		lines.push(">");
 		for (const ul of opts.userText.split(/\r?\n/)) lines.push(`> ${ul}`);
 	}
-	if (GLOSS_AI_MODES.has(opts.modeId)) {
+	if (isAiMode(opts.modeId)) {
 		lines.push(">");
 		lines.push("> <!-- ai response pending -->");
 	}
@@ -660,7 +794,7 @@ export class AnnotationPreview extends Component {
 		el.empty();
 		el.dataset.glossMode = saved.mode;
 		el.createDiv({ cls: "tmr-annotation-preview-mode",
-			text: saved.mode[0].toUpperCase() + saved.mode.slice(1) });
+			text: annotationMode(this.settings(), saved.mode).label });
 
 		const CHARS = PREVIEW_MAX_CHARS;
 		let body: string;
@@ -685,8 +819,8 @@ export class AnnotationPreview extends Component {
 				}
 			}
 			body = parts.join("\n\n");
-		} else if (saved.mode === "explain" && isComplete) {
-			// Explain: show the first AI response only.
+		} else if ((saved.mode === "explain" || isCustomMode(saved.mode)) && isComplete) {
+			// Explain and custom options: show the first AI response only.
 			const first = saved.turns.find((t) => t.role === "assistant");
 			body = first ? stripFootnotes(first.content) : "";
 			if (body.length > CHARS) body = body.slice(0, CHARS).trimEnd() + "…";
@@ -703,7 +837,7 @@ export class AnnotationPreview extends Component {
 			el.createDiv({ cls: "tmr-highlights-item-add-note", text: "+ Add a note" });
 			actionable = true;
 		} else {
-			const emptyText = GLOSS_AI_MODES.has(saved.mode) && isComplete
+			const emptyText = isAiMode(saved.mode) && isComplete
 				? "(no response)"
 				: this.onAddNote && saved.mode === "emphasise"
 					? "Click to add a note"
@@ -752,7 +886,9 @@ export function getSafeViewport(): { top: number; left: number; right: number; b
 		return Number.isFinite(value) ? value : 0;
 	};
 	const navbar = document.body.querySelector<HTMLElement>(".mobile-navbar");
-	const navbarTop = navbar?.getBoundingClientRect().top ?? 0;
+	// Off our views the web navbar is parked off-screen, with Obsidian's native one in its place.
+	const native = document.body.hasClass("has-native-chrome") && !document.body.hasClass("tmr-web-nav");
+	const navbarTop = (native ? navbar?.offsetTop : navbar?.getBoundingClientRect().top) ?? 0;
 	return {
 		top: inset("--safe-area-inset-top"),
 		left: inset("--safe-area-inset-left"),
@@ -994,7 +1130,7 @@ export interface GlossSurfaceOptions {
 	 *  opt out (same-page selections only in v1). */
 	onExtend?: () => void;
 	/** A tile was submitted with `text`. Empty text only reaches here for
-	 *  Emphasise — the other modes require content. */
+	 *  Emphasise; an AI mode sends its own name instead. */
 	onSubmit: (modeId: string, text: string) => void | Promise<void>;
 	/** The user dismissed the input with Escape. Hosts tear down their own
 	 *  selection state here; the surface has already hidden itself. */
@@ -1004,6 +1140,8 @@ export interface GlossSurfaceOptions {
 	 *  behind it on mobile — can't see it through its own entry points. Closing
 	 *  already routes through `onDismiss` or the host's own submit handler. */
 	onInputOpen?: () => void;
+	/** Text the input opens with, when the passage already carries a note. */
+	initialText?: () => string;
 }
 
 /** The GlossBar, its per-tile tooltip, and the annotation input — the three
@@ -1013,17 +1151,20 @@ export interface GlossSurfaceOptions {
  *  floater nodes are torn down with the host (`host.addChild(surface)`). */
 export class GlossSurface extends Component {
 	private barEl: HTMLElement | null = null;
+	private barKey = "";
 	private inputEl: HTMLElement | null = null;
 	private tooltipEl: HTMLElement | null = null;
 	private linkSuggest: WikilinkSuggest | null = null;
 	private activeMode: string | null = null;
 	private kbdDispose: (() => void) | null = null;
+	private awaitingFocus = false;
 
 	constructor(private opts: GlossSurfaceOptions) {
 		super();
 	}
 
 	onunload(): void {
+		holdNativeChrome(this, false);
 		this.untrackKeyboard();
 		this.linkSuggest?.close();
 		this.barEl?.remove();
@@ -1044,9 +1185,9 @@ export class GlossSurface extends Component {
 		return !!this.inputEl && !this.inputEl.hasClass("tmr-hidden");
 	}
 
-	/** The mode whose input panel is open, or null. */
-	get mode(): string | null {
-		return this.activeMode;
+	/** Open but never focused: no keyboard yet, and the selection behind it can still change. */
+	get inputAwaitingFocus(): boolean {
+		return this.awaitingFocus && this.inputOpen;
 	}
 
 	get suggestOpen(): boolean {
@@ -1059,14 +1200,14 @@ export class GlossSurface extends Component {
 		return !!this.barEl?.contains(node) || !!this.inputEl?.contains(node);
 	}
 
-	/** The gloss mode a numeric shortcut (1–5) maps to right now, or null if the
+	/** The gloss mode a numeric shortcut (1–5, by tile position) maps to right now, or null if the
 	 *  shortcut isn't currently actionable: the GlossBar is hidden, a mode input
 	 *  panel is open (the number belongs to that field), or the mode is
 	 *  suppressed in Lite mode / disabled on this surface. Mirrors tile order. */
 	shortcutMode(slot: number): string | null {
 		if (!this.barVisible) return null;
 		if (this.inputOpen) return null;
-		const mode = GLOSS_MODES[slot - 1];
+		const mode = barModes(this.opts.settings())[slot - 1];
 		if (!mode) return null;
 		// Lite mode hides the AI tiles — only Emphasise (1) stays live.
 		if (!this.opts.settings().aiFeaturesEnabled && mode.id !== "emphasise") return null;
@@ -1087,6 +1228,7 @@ export class GlossSurface extends Component {
 		// iPad Split View change moves it, and there is no re-registration hook.
 		const slot = getNavbarSlot();
 		bar.toggleClass("tmr-gloss-docked", !!slot);
+		holdNativeChrome(this, !!slot);
 		if (slot) {
 			// The tile click needs the selection rect, which positionFloater
 			// would normally have recorded.
@@ -1118,8 +1260,10 @@ export class GlossSurface extends Component {
 	syncModeState(): void {
 		const bar = this.barEl;
 		if (!bar) return;
-		// Lite mode (no AI) collapses the bar to the Emphasise tile only.
-		bar.toggleClass("tmr-gloss-lite", !this.opts.settings().aiFeaturesEnabled);
+		// Lite mode (no AI) collapses the bar to the Emphasise tile only, and hiding
+		// every AI option leaves the same bar.
+		const settings = this.opts.settings();
+		bar.toggleClass("tmr-gloss-lite", !settings.aiFeaturesEnabled || barModes(settings).length === 1);
 		const disabled = this.opts.disabledModes?.() ?? new Map<string, string>();
 		for (const tile of Array.from(bar.querySelectorAll<HTMLElement>(".tmr-gloss-tile"))) {
 			const id = tile.dataset.glossMode;
@@ -1130,23 +1274,23 @@ export class GlossSurface extends Component {
 	/** `standalone` opens the panel with no GlossBar behind it, for a host that
 	 *  already knows what the text will be written to — editing a saved
 	 *  annotation, or a Lite-mode selection under `quickHighlightOn`. */
-	openInput(modeId: string, selectionRect: DOMRect, standalone = false): void {
+	openInput(modeId: string, selectionRect: DOMRect, standalone = false, focus = true): void {
 		// The raised bar *is* the "there is a live selection" signal — without it
 		// the host has nothing to anchor a submit to, and the input would collect
 		// text that silently goes nowhere.
 		if (!this.barVisible && !standalone) return;
-		if (!GLOSS_MODES.some((m) => m.id === modeId)) return;
+		if (!barModes(this.opts.settings()).some((m) => m.id === modeId)) return;
 		if (this.opts.disabledModes?.().has(modeId)) return;
 		this.activeMode = modeId;
-		this.barEl?.addClass("tmr-hidden");
-		this.hideTileTooltip();
+		this.awaitingFocus = !focus;
+		this.hideBar();
 		const panel = this.ensureInput();
 		this.syncInputTheme();
 		panel.dataset.glossMode = modeId;
 		const input = panel.querySelector<HTMLInputElement>(".tmr-gloss-input-field");
 		if (input) {
-			input.value = "";
-			input.placeholder = GLOSS_PLACEHOLDERS[modeId] ?? "";
+			input.value = this.opts.initialText?.() ?? "";
+			input.placeholder = GLOSS_PLACEHOLDERS[modeId] ?? GLOSS_PLACEHOLDERS.enquiry;
 		}
 		panel.removeClass("tmr-hidden");
 		// On touch the input has to clear the on-screen keyboard, which the
@@ -1158,26 +1302,52 @@ export class GlossSurface extends Component {
 			// Clear any inline top a previous desktop-style open may have left
 			// behind, which would outrank the stylesheet and fight `bottom`.
 			panel.style.removeProperty("top");
-			this.trackKeyboard();
+			if (focus) {
+				this.trackKeyboard();
+			} else {
+				this.untrackKeyboard();
+				panel.removeClass("tmr-gloss-input-top");
+				this.restInput(panel);
+				panel.addClass("tmr-gloss-input-ready");
+			}
 		} else {
 			this.positionFloater(panel, selectionRect);
 		}
-		input?.focus();
+		if (focus) input?.focus();
 		this.opts.onInputOpen?.();
 	}
 
+	/** Lite-mode quick highlight for a fresh selection. Touch opens it unfocused: the
+	 *  keyboard rising mid-gesture reflows the page and collapses the selection. */
+	openQuickHighlight(selectionRect: DOMRect): void {
+		this.openInput("emphasise", selectionRect, true, !Platform.isMobile);
+	}
+
+	/** Where the docked GlossBar would stand, until a tap in the field brings the keyboard up. */
+	private restInput(panel: HTMLElement): void {
+		const slot = getNavbarSlot();
+		holdNativeChrome(this, !!slot);
+		const floor = slot ? slot.top + slot.height : getSafeViewport().bottom - 16;
+		panel.style.bottom = `${window.innerHeight - floor}px`;
+		if (slot) panel.style.minHeight = `${slot.height}px`;
+	}
+
 	hideBar(): void {
+		holdNativeChrome(this, false);
 		this.barEl?.addClass("tmr-hidden");
 		this.hideTileTooltip();
 	}
 
 	hideInput(): void {
+		this.awaitingFocus = false;
 		this.untrackKeyboard();
+		holdNativeChrome(this, false);
 		this.inputEl?.addClass("tmr-hidden");
 		this.inputEl?.removeClass("tmr-gloss-input-docked");
 		this.inputEl?.removeClass("tmr-gloss-input-top");
 		this.inputEl?.removeClass("tmr-gloss-input-ready");
 		this.inputEl?.style.removeProperty("bottom");
+		this.inputEl?.style.removeProperty("min-height");
 		this.linkSuggest?.close();
 		this.activeMode = null;
 	}
@@ -1233,9 +1403,13 @@ export class GlossSurface extends Component {
 	// ── Floater construction ────────────────────────────────────────────────
 
 	private ensureBar(): HTMLElement {
-		if (this.barEl) return this.barEl;
+		const modes = barModes(this.opts.settings());
+		const key = JSON.stringify(modes);
+		if (this.barEl && key === this.barKey) return this.barEl;
+		this.barEl?.remove();
+		this.barKey = key;
 		const bar = document.body.createDiv({ cls: "tmr-gloss-bar tmr-hidden" });
-		GLOSS_MODES.forEach((mode, idx) => {
+		modes.forEach((mode, idx) => {
 			const tile = bar.createEl("button", { cls: "tmr-gloss-tile" });
 			tile.dataset.glossMode = mode.id;
 			tile.dataset.shortcut = String(idx + 1);
@@ -1329,6 +1503,11 @@ export class GlossSurface extends Component {
 			input.value = input.value.slice(0, caret) + "]]" + input.value.slice(caret);
 			input.setSelectionRange(caret, caret);
 		});
+		this.registerDomEvent(input, "focus", () => {
+			if (!this.awaitingFocus) return;
+			this.awaitingFocus = false;
+			if (panel.hasClass("tmr-gloss-input-docked")) this.trackKeyboard();
+		});
 		this.linkSuggest = new WikilinkSuggest(this.opts.app, input, () => this.opts.sourcePath());
 		this.inputEl = panel;
 		this.syncInputTheme();
@@ -1344,13 +1523,17 @@ export class GlossSurface extends Component {
 		if (!mode) return;
 		const input = this.inputEl?.querySelector<HTMLInputElement>(".tmr-gloss-input-field");
 		const text = input?.value.trim() ?? "";
-		// Non-emphasise modes require at least some text. Emphasise-with-empty
-		// writes a bare colour-flagged callout (spec §Phase 2, Emphasise).
-		if (mode !== "emphasise" && text.length === 0) {
+		if (!isAiMode(mode) || text) {
+			await this.opts.onSubmit(mode, text);
+			return;
+		}
+		const settings = this.opts.settings();
+		if (settings.glossbar[mode]?.needsText) {
 			input?.focus();
 			return;
 		}
-		await this.opts.onSubmit(mode, text);
+		// Providers reject an empty message, so the option's own name stands in for one.
+		await this.opts.onSubmit(mode, annotationMode(settings, mode).label);
 	}
 
 	// ── Tile tooltip ────────────────────────────────────────────────────────
@@ -1440,13 +1623,15 @@ export function registerTouchSelectionRaise(
 	owner.register(() => {
 		if (timer !== null) window.clearTimeout(timer);
 	});
+	// A focused input owns the selection — re-raising would close it out from
+	// under a half-typed annotation. An unfocused quick highlight follows the handles.
+	const inputOwnsSelection = (): boolean => surface.inputOpen && !surface.inputAwaitingFocus;
 	owner.registerDomEvent(document, "selectionchange", () => {
-		// The input owns the selection once it's open — re-raising here would
-		// close it out from under a half-typed annotation.
-		if (surface.inputOpen) return;
+		if (inputOwnsSelection()) return;
 		if (timer !== null) window.clearTimeout(timer);
 		timer = window.setTimeout(() => {
 			timer = null;
+			if (inputOwnsSelection()) return;
 			raise();
 		}, SELECTION_SETTLE_MS);
 	});

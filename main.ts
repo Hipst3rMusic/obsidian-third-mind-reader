@@ -9,6 +9,7 @@ import {
 	type SettingDefinitionPage,
 	Menu,
 	App,
+	Component,
 	ItemView,
 	WorkspaceLeaf,
 	type ViewStateResult,
@@ -18,7 +19,6 @@ import {
 	addIcon,
 	Notice,
 	SecretComponent,
-	TextAreaComponent,
 	TextComponent,
 	Modal,
 	Platform,
@@ -33,33 +33,44 @@ import {
 	sanitizeHTMLToDom,
 } from "obsidian";
 import {
-	parseEpub,
+	parseBook,
+	READER_EXTENSIONS,
 	renderSpineRange,
 	expandSelfClosingTags,
 	revokeImageUrls,
+	releaseImages,
+	imageUrl,
+	IMAGE_ATTR,
 	extractLinkPreview,
 	resolveEpubHref,
-	resolveRelativePath,
 	EpubBook,
 	EpubDrmError,
 	EpubTocItem,
-	packEpubFolder,
 	type EpubLinkPreview,
-	type EpubPackFs,
 } from "./epub";
-import { OffsetMap, type CursorRange, isRegisterableBlock, REGISTERABLE_BLOCK_SELECTOR } from "./pretext-layer";
-import { isLocalEndpoint, probeProvider, starterModel, type AiProvider, type ProviderKind, type LocalRuntime } from "./ai-client";
+import { OffsetMap, type CursorRange, isRegisterableBlock, REGISTERABLE_BLOCK_SELECTOR, decorateChapterOpeners } from "./pretext-layer";
+import { paintTocPages, renderTocTree, revealActiveTocRows } from "./toc-tree";
+import { findPrintPages, lastLabelBefore, pageAtTop, type PlacedMark, type PrintPages } from "./print-pages";
+import { ReadingPace, countWords, readSamples, timeLeftLabel } from "./reading-pace";
+import { capitalCrossed, capitalLeftOut, selectCapitalWord, textRects, tintCapitals, type Point } from "./capital-selection";
+import { CapitalWatcher, capitalRenderer, disposeCapitals, paintCapitals, stripCapitals, type CapitalLayout } from "./initials";
+import { CAPITAL_CHOICES, CAPITAL_FAMILIES, CAPITAL_MODES, capitalPool, capitalStyleFor, isCapitalChoice, isCapitalMode, resolveCapitals, toggleInPool, type CapitalChoice, type CapitalFamily, type CapitalMode } from "./initials-styles";
+import { activeProvider, isLocalEndpoint, probeProvider, REASONING_EFFORTS, starterModel, supportsReasoningEffort, type AiProvider, type ProviderKind, type LocalRuntime, type ReasoningEffort } from "./ai-client";
 import { findFlaggedDocs, processPendingInFile } from "./ai-queue";
-import { LibraryView, LIBRARY_VIEW_TYPE } from "./library-view";
-import { type LibraryBook, type LibraryOverride, scanLibrary, invalidateMetaCache, configureLibraryPaths, libraryRootPath, annotationsFolderPath, defaultAnnotationsPath, DEFAULT_LIBRARY_ROOT, companionDocPath, findCompanionDoc, isCompanionDoc, watchCompanionDocs, sanitizeFileName, isExplodedEpub } from "./library-scan";
+import { CapitalPickerModal, LibraryView, renderCapitalGrid, LIBRARY_VIEW_TYPE, LIBRARY_CARD_STYLES, type LibraryCardStyle } from "./library-view";
+import { type LibraryBook, type LibraryOverride, scanLibrary, invalidateMetaCache, configureLibraryPaths, libraryRootPath, annotationsFolderPath, defaultAnnotationsPath, DEFAULT_LIBRARY_ROOT, companionDocPath, companionDocName, cleanNoteName, DEFAULT_NOTE_NAME, findCompanionDoc, isCompanionDoc, watchCompanionDocs, isExplodedEpub } from "./library-scan";
+import { findBooks, importBooks, IMPORT_EXTENSIONS, type ImportEntry } from "./book-import";
 // Shared Gloss grammar — the annotation surface, saved-highlight model, and
 // companion-doc writers that the EPUB reader and the PDF controller both drive.
 import {
 	ANCHOR_PREFIX_LEN,
 	AnnotationPreview,
 	BOOKMARK_MODE,
-	GLOSS_AI_MODES,
-	GLOSS_MODES,
+	isAiMode,
+	annotationMode,
+	barModes,
+	glossbarCss,
+	modeTextColour,
 	GlossSurface,
 	applyGlossTheme,
 	fileCallout,
@@ -90,25 +101,35 @@ import {
 	type HighlightsPaneHost,
 	type PaneTab,
 } from "./highlights-pane";
+import { customSettingPage, glossbarPage } from "./glossbar-settings";
 import { type NoteSection, needsOrganising, organiseNote, spineNoteSection } from "./note-layout";
 import { registerNoteFoldActions } from "./note-actions";
 import { PdfGlossManager, pdfNoteSections } from "./pdf-gloss";
-// Bundled 3C typefaces (OFL/Apache). Imported as base64 data URLs (see
-// esbuild.config.mjs `dataurl` loader) so they ship inside main.js and render
-// for BRAT testers, whose vaults never receive the loose fonts/ folder.
-import RosarivoRegular from "./fonts/Rosarivo-Regular.ttf";
-import RosarivoItalic from "./fonts/Rosarivo-Italic.ttf";
-import LabradaRegular from "./fonts/Labrada-VariableFont_wght.ttf";
-import LabradaItalic from "./fonts/Labrada-Italic-VariableFont_wght.ttf";
-import KodeMono from "./fonts/KodeMono-VariableFont_wght.ttf";
+import { registerNativeChrome, sheetKeyboardUp } from "./native-chrome";
+import { addBundledFonts, loadCyrillicFaces } from "./bundled-fonts";
+import { PAGED, PageSettler, sideOnScreen, VERTICAL, type PageFlow, type PageOf } from "./page-flow";
+import { keptText, trimToPage } from "./page-selection";
+import { SpreadSlide } from "./spread-slide";
+import { WheelTurns } from "./wheel-turns";
 
 export const READER_VIEW_TYPE = "third-mind-reader";
+
+export function underWindowButtons(el: HTMLElement): boolean {
+	const doc = el.ownerDocument;
+	const body = doc.body.classList;
+	const band = parseFloat(getComputedStyle(doc.body).getPropertyValue("--header-height")) || 40;
+	return body.contains("is-hidden-frameless") && !body.contains("is-fullscreen")
+		&& !!el.closest(".workspace-tabs")?.classList.contains("mod-top-left-space")
+		&& el.getBoundingClientRect().top < band;
+}
 
 // Book search: shortest queryable string, total hits collected before bailing,
 // and how many rows actually render (the rest collapse into a "more" footer).
 const SEARCH_MIN_CHARS = 2;
 const SEARCH_MAX_HITS = 500;
 const SEARCH_RENDER_CAP = 100;
+
+const isMeasureCount = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 1;
 
 /** One registry entry per document, so every open reader adds and removes its own ranges. */
 let adjacentHighlight: Highlight | null = null;
@@ -129,15 +150,6 @@ function adjacentFadeLadder(): Highlight[] {
 		});
 	}
 	return fadeLadder;
-}
-
-interface ImportEntry {
-	/** Book root as it appears in `webkitRelativePath`, e.g. `Books/Zen.epub`. */
-	root: string;
-	name: string;
-	finalName: string;
-	checked: boolean;
-	files: Map<string, File>;
 }
 
 interface AiDefaults {
@@ -178,7 +190,8 @@ interface ThirdMindReaderSettings {
 	/** Edited system-prompt templates per AI Gloss mode; a missing mode uses the
 	 *  default. `{book}` is substituted with the book title; the selected passage
 	 *  is appended automatically by `buildAiSystemPrompt`. */
-	systemPrompts: Partial<Record<AiPromptMode, string>>;
+	systemPrompts: Partial<Record<string, string>>;
+	glossbar: GlossHostSettings["glossbar"];
 	/** Per-book display overrides for title/author, keyed by vault path. The
 	 *  epub file is never modified — these only change how the Library renders
 	 *  (e.g. trimming a junk suffix baked into the OPF metadata). */
@@ -187,19 +200,22 @@ interface ThirdMindReaderSettings {
 	 *  which is always pinned leftmost). Also lets a freshly added but still-empty
 	 *  folder appear as a tab. */
 	libraryCollectionOrder: string[];
+	libraryCards: LibraryCardStyle;
 	/** Vault folder holding the user's books. Everything else the Library shows
 	 *  — collection tabs, imports — hangs off this. */
 	libraryRoot: string;
 	/** Where new companion docs are written. Empty means "derive from
 	 *  `libraryRoot`"; existing docs are found by their `source:` link wherever they sit. */
 	annotationsFolder: string;
+	/** Name for new companion docs, with `{{title}}` for the book's title. Empty means the default. */
+	annotationsNoteName: string;
 	/** Which one-shot prompts this vault has already seen, keyed by
 	 *  {@link OneTimeKey}. Written through `markSeen`, which persists before the
 	 *  prompt is shown — an in-memory-only flag re-fires after a crash. */
 	seenOnce: Record<string, boolean>;
 	/** Lite mode: a selection opens the Emphasise input directly. Split per platform
 	 *  because data.json syncs — a phone must not inherit the desktop's choice. */
-	quickHighlight: { desktop: boolean; mobile: boolean };
+	quickHighlight: { desktop: boolean; touch: boolean };
 	/** Reader body text size in px, or `null` to follow Obsidian's own
 	 *  Appearance → Font size (the default). A sentinel rather than a number
 	 *  that happens to match: someone who sets 20 here and later moves the app
@@ -218,6 +234,16 @@ interface ThirdMindReaderSettings {
 	/** How the neighbouring pages that bleed into the side margins are drawn.
 	 *  Desktop only: touch layouts always clip them. */
 	readerAdjacentPages: "visible" | "muted" | "hidden";
+	/** Phones have room for one line. What's left in the chapter and the book page
+	 *  take turns; this says which one shows while reading. */
+	phoneReadingLine: "left" | "page";
+	chapterLeft: "turns" | "time";
+	capitalsMode: CapitalMode;
+	/** The style used in "one" mode: "classic", "off" or a family id from initials-styles. */
+	chapterInitials: CapitalChoice;
+	capitalsByBook: Record<string, CapitalChoice>;
+	/** Families left out of the rotation. */
+	capitalsExcluded: string[];
 	/** 3C dark lets Obsidian's Translucent window show through. Off keeps it solid. */
 	translucent3c: boolean;
 	annotationsExpanded: boolean;
@@ -279,12 +305,15 @@ const DEFAULT_SETTINGS: ThirdMindReaderSettings = {
 	showBareFlaggedConversations: false,
 	deferAiToDesktop: false,
 	systemPrompts: {},
+	glossbar: {},
 	libraryOverrides: {},
 	libraryCollectionOrder: [],
+	libraryCards: "both",
 	libraryRoot: DEFAULT_LIBRARY_ROOT,
 	annotationsFolder: "",
+	annotationsNoteName: "",
 	seenOnce: {},
-	quickHighlight: { desktop: true, mobile: false },
+	quickHighlight: { desktop: true, touch: true },
 	readerFontSize: null,
 	readerFont: "default",
 	readerLineHeight: null,
@@ -292,6 +321,12 @@ const DEFAULT_SETTINGS: ThirdMindReaderSettings = {
 	readerLineWidth: null,
 	readerMargins: null,
 	readerAdjacentPages: "muted",
+	phoneReadingLine: "page",
+	chapterLeft: "turns",
+	capitalsMode: "fresh",
+	chapterInitials: CAPITAL_FAMILIES[0].id,
+	capitalsByBook: {},
+	capitalsExcluded: [],
 	translucent3c: true,
 	annotationsExpanded: false,
 };
@@ -316,6 +351,37 @@ function appTextSize(): number {
  *  "Back" pill and its dot both go. Counted in either direction — see
  *  `registerReadingTurn` for why. */
 const BACK_PILL_COMMIT_TURNS = 3;
+const ADJACENT_MOUNT_DELAY_MS = 300;
+const STORED_MEASURE_BUCKETS = 6;
+const IMAGE_WAIT_CAP_MS = 1500;
+/** Counting chapters holds the window up, so it waits this long after the reader last did anything. */
+const COUNT_AFTER_TOUCH_MS = 400;
+const STORE_COUNTS_EVERY_MS = 2000;
+const HIDDEN_RELEASE_DELAY_MS = 60_000;
+
+interface SectionCount {
+	spreads: number;
+	columns: number;
+}
+
+interface StoredMeasures {
+	stamp: string;
+	buckets: Record<string, Record<string, [number, number, SectionExtras?]>>;
+	/** Undefined until the book has been searched for printed page markers. */
+	print?: PrintPages | null;
+}
+
+/** Read off a chapter while it is laid out for counting. */
+interface SectionExtras {
+	words: number;
+	/** Page of each contents entry that points inside the chapter, from the chapter's start. */
+	toc: Record<string, number>;
+}
+
+/** Kept on the device: a phone page and a desktop spread are read at different speeds. */
+const READING_PACE_KEY = "tmr-reading-pace";
+const READING_TICK_MS = 1_000;
+const ANCHOR_MEASURE_DELAY_MS = 350;
 
 /** Inline SVG for the 3C logo (from Hipst3r-DLS/3CLibrary.pen, node 0goli).
  *  Exported so the Library's 3C-mode toggle reuses the exact same mark. */
@@ -332,7 +398,6 @@ export const LOGO_3C_SVG =
 interface ReaderSection {
 	id: string;
 	label: string;
-	tocHref: string;
 	startSpine: number;
 	endSpine: number;
 }
@@ -352,34 +417,38 @@ function bookSections(book: Pick<EpubBook, "toc" | "spine">): ReaderSection[] {
 	};
 	walkAll(book.toc);
 
-	const rawSections: { label: string; href: string; startSpine: number }[] = [];
+	const rawSections: { label: string; startSpine: number }[] = [];
 	const seenSpines = new Set<number>();
 	for (const entry of tocItems) {
 		const path = entry.href.split("#", 1)[0];
 		const idx = book.spine.findIndex((s) => s.href === path);
 		if (idx >= 0 && !seenSpines.has(idx)) {
 			seenSpines.add(idx);
-			rawSections.push({ label: entry.label, href: entry.href, startSpine: idx });
+			rawSections.push({ label: entry.label, startSpine: idx });
 		}
 	}
 
 	if (rawSections.length === 0) {
 		for (let i = 0; i < book.spine.length; i++) {
-			rawSections.push({ label: `Section ${i + 1}`, href: book.spine[i].href, startSpine: i });
+			rawSections.push({ label: `Section ${i + 1}`, startSpine: i });
 		}
 	}
 
 	rawSections.sort((a, b) => a.startSpine - b.startSpine);
-	return rawSections.map((s, i) => {
+	const sections = rawSections.map((s, i) => {
 		const nextStart = rawSections[i + 1]?.startSpine ?? book.spine.length;
 		return {
 			id: `sec-${i}`,
 			label: s.label,
-			tocHref: s.href,
 			startSpine: s.startSpine,
 			endSpine: Math.max(s.startSpine, nextStart - 1),
 		};
 	});
+	const firstStart = sections[0]?.startSpine ?? 0;
+	if (firstStart > 0) {
+		sections.unshift({ id: FRONT_SECTION_ID, label: "Front matter", startSpine: 0, endSpine: firstStart - 1 });
+	}
+	return sections;
 }
 
 /** One registerable block of the book-search index. `paraId` is predicted to
@@ -399,7 +468,6 @@ interface BookSearchHit {
 }
 
 interface RenderUnit {
-	id: string;
 	sectionIds: string[];
 	sectionOffsets: number[];
 	startSpine: number;
@@ -414,6 +482,9 @@ interface RenderUnit {
 interface ReaderPosition {
 	unitIndex: number;
 	spread: number;
+	/** How many pages the unit had when `spread` was saved. A page with no text to
+	 *  anchor to is found again by its share of the unit. */
+	pages?: number;
 	/** Last-active right-rail tab for this book. Persisted across sessions
 	 *  so re-opening a book whose user was last on Conversations restores
 	 *  there. Optional for backward compat — Phase 2 stored positions
@@ -424,6 +495,8 @@ interface ReaderPosition {
 	 *  Optional for backward compat — books last read before Phase D lack it
 	 *  (the Library treats absent as "Unread"). */
 	pct?: number;
+	/** The page was saved before the book was counted, so `pct` is still behind it. */
+	pctDue?: boolean;
 	/** Epoch ms of the last position change, written alongside `pct`. Sorts the
 	 *  Library shelf most-recent-first. Absent on books never opened *and* on
 	 *  everything read before this shipped — both sort to the alphabetical tail,
@@ -432,6 +505,11 @@ interface ReaderPosition {
 	/** Where the page is in the text. Outranks `unitIndex`/`spread`, which only
 	 *  mean something at the layout they were saved under. */
 	anchor?: PositionAnchor;
+	/** Set on every save since front matter became a section. Without it, `unitIndex`
+	 *  counts units from the first ToC entry and `legacyStart` translates it. */
+	frontMatter?: boolean;
+	/** First file of the unit. `unitIndex` alone can shift once the chapters before it are counted. */
+	spine?: number;
 }
 
 /** `char` is the first character on the page, in the same offset space as
@@ -442,9 +520,21 @@ interface PositionAnchor {
 	char: number;
 }
 
-type StartPosition = Pick<ReaderPosition, "unitIndex" | "spread" | "anchor">;
+type StartPosition = Pick<ReaderPosition, "unitIndex" | "spread" | "pages" | "anchor" | "frontMatter" | "spine">;
+const FRONT_SECTION_ID = "sec-front";
 
 type LayoutMode = "spread" | "single";
+/** Kept on the device, so a phone's choice never syncs to the desktop. */
+const PAGE_FLOW_KEY = "tmr-page-flow";
+
+function verticalPagesOn(app: App): boolean {
+	return Platform.isPhone && app.loadLocalStorage(PAGE_FLOW_KEY) !== "paged";
+}
+
+/** Desktop keeps its two-page spreads and turns them upwards instead of sideways. */
+function stackedSpreadsOn(app: App): boolean {
+	return !Platform.isMobile && app.loadLocalStorage(PAGE_FLOW_KEY) === "vertical";
+}
 
 /** Persisted reader leaf state (getState/setState round-trip). Obsidian
  *  sometimes hands the state back nested one level deep on tab restore,
@@ -476,19 +566,19 @@ const GLOSS_HELP_DESC: Record<string, string> = {
 	enquiry: "Open back-and-forth conversation with AI",
 };
 
-/** Built from `GLOSS_MODES` rather than restated, so the help sheet cannot list
+/** Built from `barModes` rather than restated, so the help sheet cannot list
  *  a mode, colour, icon or order the GlossBar doesn't have. The numeric keys are
  *  positional for the same reason — `1`–`5` are bound by tile index. */
-function glossHelpRows(touch: boolean): HelpRow[] {
+function glossHelpRows(touch: boolean, settings: GlossHostSettings): HelpRow[] {
 	return [
 		{ key: "Select Text", desc: "Surfaces the Gloss toolbar over your selection" },
-		...GLOSS_MODES.map((m, i) => ({
+		...barModes(settings).map((m, i) => ({
 			...(touch ? { icon: m.icon } : { key: String(i + 1) }),
 			// Exclaim's tile fill (#7d2e2e) is a dark maroon meant to sit *behind*
 			// white text; as a label colour on the dark sheet it reads as a smudge,
 			// so it borrows the brighter icon token instead.
-			label: { text: m.label, color: `var(--tmr-c-${m.id === "exclaim" ? "exclaim-icon" : m.id})` },
-			desc: GLOSS_HELP_DESC[m.id],
+			label: { text: m.label, color: modeTextColour(settings, m.id) },
+			desc: GLOSS_HELP_DESC[m.id] ?? "Your own prompt",
 		})),
 	];
 }
@@ -498,7 +588,7 @@ function glossHelpRows(touch: boolean): HelpRow[] {
  *  chrome buttons — so each row shows that button's own icon. Icon names come
  *  from the controls themselves (`table-of-contents`, `tmr-icon-book-search`,
  *  `BOOKMARK_MODE.icon`, `pencil-line`). */
-function helpGroups(touch: boolean): { heading: string; rows: HelpRow[] }[] {
+function helpGroups(touch: boolean, settings: GlossHostSettings): { heading: string; rows: HelpRow[] }[] {
 	return [
 		{
 			heading: "Reading",
@@ -518,7 +608,7 @@ function helpGroups(touch: boolean): { heading: string; rows: HelpRow[] }[] {
 					{ key: "Esc", desc: "Close a panel or dismiss the Gloss toolbar" },
 				],
 		},
-		{ heading: "Annotating – Select Text, Then Press", rows: glossHelpRows(touch) },
+		{ heading: "Annotating – Select Text, Then Press", rows: glossHelpRows(touch, settings) },
 	];
 }
 
@@ -535,9 +625,8 @@ class FolderSuggest extends AbstractInputSuggest<TFolder> {
 	protected getSuggestions(query: string): TFolder[] {
 		const q = query.trim().toLowerCase();
 		const annotations = annotationsFolderPath();
-		const folders = this.app.vault.getAllLoadedFiles()
-			.filter((f): f is TFolder => f instanceof TFolder && f.path !== "/"
-				&& f.path !== annotations && !f.path.startsWith(`${annotations}/`));
+		const folders = this.app.vault.getAllFolders()
+			.filter((f) => f.path !== annotations && !f.path.startsWith(`${annotations}/`));
 		return folders.filter((f) => f.path.toLowerCase().includes(q)).slice(0, 50);
 	}
 
@@ -663,11 +752,11 @@ class HelpModal extends Modal {
 		header.createEl("p", {
 			cls: "tmr-help-intro",
 			text: touch
-				? "Third Mind Reader has been adapted to work on Mobile & Tablet Devices. Tap on either side to navigate, and the centre to reveal the panel buttons."
+				? "Third Mind Reader has been adapted to work on Mobile & Tablet Devices. Scroll/Tap on either side to navigate, tap the centre to reveal the panel buttons."
 				: "Third Mind Reader is keyboard-first. Hover over the page to reveal the panel buttons, everything else is a keystroke away.",
 		});
 
-		for (const group of helpGroups(touch)) {
+		for (const group of helpGroups(touch, this.glossSettings)) {
 			const section = contentEl.createDiv({ cls: "tmr-help-section" });
 			section.createDiv({ cls: "tmr-help-group", text: group.heading });
 			for (const row of group.rows) {
@@ -722,6 +811,8 @@ interface CapacitorGlobal {
 export class ReaderView extends ItemView {
 	private currentFile: TFile | null = null;
 	private popoutGuardEl: HTMLElement | null = null;
+	/** Owns every listener `renderShell` adds: on the view itself they would hold each old page until the tab closes. */
+	private shell = this.addChild(new Component());
 	private book: EpubBook | null = null;
 
 	private spineIndex = 0;
@@ -735,11 +826,14 @@ export class ReaderView extends ItemView {
 	 *  run while another pass holds this.units mid-rebuild (transiently
 	 *  empty), and deriving the section from an empty model fabricated
 	 *  "section 0" — the post-reload yank back to the cover. */
+	/** Where the last jump was headed, until the reader goes anywhere else. */
+	private landing: { page: () => number; record: boolean } | null = null;
 	private posAnchor: { sectionIdx: number; offset: number; count: number } | null = null;
 	private tocAnchorPageMap: Array<{ spreadOffset: number; href: string }> = [];
 	private adjacentRanges: Range[] = [];
 	private pageRange: Range | null = null;
 	private fadingRanges: Range[] = [];
+	private muteTextCache = new WeakMap<Element, Text[]>();
 	private fadeFrame: number | null = null;
 
 	/** Last `appearanceSignature()` applied; empty before the first call. Guards
@@ -769,6 +863,7 @@ export class ReaderView extends ItemView {
 	private referenceTapEl: Element | null = null;
 	private isDraggingProgress = false;
 	private selectingFromSpread = false;
+	private dragPoints: Point[] = [];
 	private progressTooltipRaf: number | null = null;
 	private pendingProgressMouseEvent: MouseEvent | null = null;
 
@@ -804,6 +899,8 @@ export class ReaderView extends ItemView {
 	private mobilePagesEl: HTMLElement | null = null;
 	private mobileLocalPage = 1;
 	private mobilePagesLeft = 0;
+	private bookPage: { at: string; of: string } | null = null;
+	private chapterMinutes: number | null = null;
 
 	private measurementSpreadEl: HTMLElement | null = null;
 	private measurementContentEl: HTMLElement | null = null;
@@ -820,12 +917,39 @@ export class ReaderView extends ItemView {
 	private unitStartSpreads: number[] = [];
 	// Keyed `sectionId@geometryBucket`; persists across resizes (values are only
 	// valid for their own bucket by construction). Cleared on book change.
-	private spreadMeasureCache = new Map<string, { spreads: number; columns: number }>();
+	private spreadMeasureCache = new Map<string, SectionCount>();
+	/** Counts taken while the pane was between sizes, good only until the pass that follows. */
+	private looseCounts = new Map<string, SectionCount>();
+	/** Every chapter is counted at the model's size. Until then the uncounted ones stand in as
+	 *  one page each, so nothing that adds up the whole book may be shown or saved. */
+	private countsReady = false;
+	/** Bumped to call off the counting under way. */
+	private countingId = 0;
+	private measuring: Promise<unknown> = Promise.resolve();
+	private urgentCounts = 0;
+	private lastTouched = 0;
+	private sectionExtras = new Map<string, SectionExtras>();
+	/** Contents entry href → page within its render unit, for the current layout. */
+	private tocOffsets = new Map<string, number>();
+	private pace: ReadingPace | null = null;
+	private printPages: PrintPages | null | undefined;
+	/** Printed page markers in the mounted unit. */
+	private printMarks: PlacedMark[] = [];
+	private measureStamp = "";
+	private capitalLayout: CapitalLayout = "ornate";
+	private capitalFamily: CapitalFamily | null = null;
+	private keptCapital: { path: string; family: CapitalFamily | null } | null = null;
+	private capitalWatcher: CapitalWatcher | null = null;
+	private storedMeasuresUnverified = false;
 	// Exact position per committed geometry bucket, saved when a resize leaves
 	// it. Fractional spread⇄page count ratios (7 spreads ⇄ 15 pages) make the
 	// scaled remap drift by one on round-trips; returning to a known bucket
 	// restores the exact spot instead. Cleared on book change.
-	private lastPositionByBucket = new Map<string, { unitIndex: number; spread: number }>();
+	private lastPositionByBucket = new Map<string, { sectionIdx: number; offset: number }>();
+	/** The place the book opened at, until the reader moves. */
+	private restoredAnchor: PositionAnchor | null = null;
+	/** Where a book opened out of sight belongs, until it has a page to be put on. */
+	private unplaced: StartPosition | null = null;
 
 	// Unit DOM is geometry-independent (pretext prepares offsets from font
 	// metrics; pagination is CSS columns re-applied at mount), so the cache is
@@ -833,6 +957,16 @@ export class ReaderView extends ItemView {
 	private unitDomCache = new Map<string, HTMLElement>();
 	private mountedUnitKeys = { prev: "", next: "" };
 	private renderToken = 0;
+	private adjacentMountTimer: number | null = null;
+	private pageFlow: PageFlow = PAGED;
+	private stacked = false;
+	private slide: SpreadSlide | null = null;
+	private pageSettler: PageSettler | null = null;
+	private cutObserver: ResizeObserver | null = null;
+	private hiddenReleaseTimer: number | null = null;
+	private released = false;
+	private restoring: Promise<void> | null = null;
+	private queuedExchangesRunning = false;
 	/** Monotonic id for queued layout passes; a pass whose id is stale by the
 	 *  time it reaches the front of the chain is skipped (a newer one follows). */
 	private layoutPassId = 0;
@@ -885,7 +1019,7 @@ export class ReaderView extends ItemView {
 	 *  DOM persists, i.e. within-unit page turns), the selection survives
 	 *  navigation, and the next reader click sets the far endpoint. */
 	private isExtending = false;
-	private extendAnchor: { node: Node; offset: number } | null = null;
+	private extendAnchor: { node: Node; offset: number; endNode: Node; endOffset: number } | null = null;
 	private extendHintEl: HTMLElement | null = null;
 	private savedHighlights: SavedHighlight[] = [];
 	/** Shared hover-preview floater for saved highlights. Child component, so
@@ -897,7 +1031,13 @@ export class ReaderView extends ItemView {
 
 	/** Path is captured at schedule time: by the time a book switch flushes,
 	 *  `currentFile` already names the incoming book. */
-	private pendingPositionSave: { path: string; timer: number; anchor: PositionAnchor | null } | null = null;
+	private pendingPositionSave: {
+		path: string;
+		timer: number;
+		anchorTimer: number;
+		anchor: PositionAnchor | null;
+		measured: boolean;
+	} | null = null;
 
 	private static readonly GAP = 48;
 	private static readonly SINGLE_PAGE_HYSTERESIS = 32;
@@ -937,6 +1077,8 @@ export class ReaderView extends ItemView {
 	private static readonly MOBILE_CAPTION_DELAY_MS = 100;
 	private static readonly MOBILE_CAPTION_MOVE_IN_MS = 140;
 	private static readonly MOBILE_CAPTION_MOVE_OUT_MS = 240;
+	private static readonly COUNTER_GAP_PX = 8;
+	private static readonly COUNTER_MARGIN_PX = 68;
 	/** How far a finger may travel and how long it may rest before the gesture
 	 *  stops counting as a tap. Generous on both axes: a thumb reaching the far
 	 *  edge of a phone rolls several px, and a tap that misses becomes a page
@@ -1034,6 +1176,7 @@ export class ReaderView extends ItemView {
 
 	async onOpen(): Promise<void> {
 		this.resizeObserver = new ResizeObserver(() => {
+			this.syncFrameClearance();
 			if (this.resizeTimer !== null) window.clearTimeout(this.resizeTimer);
 			this.resizeTimer = window.setTimeout(() => {
 				this.resizeTimer = null;
@@ -1055,15 +1198,41 @@ export class ReaderView extends ItemView {
 			);
 		}
 
+		const touched = (e: Event) => {
+			if (!(e instanceof PointerEvent) || e.type !== "pointermove" || e.buttons) this.lastTouched = performance.now();
+		};
+		for (const type of ["pointerdown", "pointermove", "pointerup", "touchmove", "wheel", "scroll", "keydown"] as const) {
+			this.registerDomEvent(this.contentEl, type, touched, { capture: true, passive: true });
+		}
+
 		this.renderShell();
-		this.registerEvent(this.app.workspace.on("layout-change", () => this.syncPopoutGuard()));
+		this.pace = new ReadingPace(
+			() => readSamples(this.app.loadLocalStorage(READING_PACE_KEY)),
+			(samples) => this.app.saveLocalStorage(READING_PACE_KEY, samples),
+		);
+		this.registerInterval(window.setInterval(() => {
+			if (this.timesChapters) this.pace?.tick(Date.now(), this.isReading());
+		}, READING_TICK_MS));
+		this.registerEvent(this.app.workspace.on("layout-change", () => {
+			this.syncPopoutGuard();
+			this.syncFrameClearance();
+		}));
+		this.registerEvent(this.app.workspace.on("css-change", () => this.syncFrameClearance()));
 		this.syncPopoutGuard();
+		this.syncFrameClearance();
 
 		this.registerDomEvent(document, "mouseup", (e: MouseEvent) => {
 			this.isDraggingProgress = false;
 			const fromSpread = this.selectingFromSpread;
 			this.selectingFromSpread = false;
-			if (fromSpread && !this.spreadEl?.contains(e.target as Node)) this.raiseGlossForSelection(true);
+			if (fromSpread && !this.spreadEl?.contains(e.target as Node)) {
+				this.dragPoints.push({ x: e.clientX, y: e.clientY });
+				this.raiseGlossForSelection(true);
+			}
+		});
+
+		this.registerDomEvent(document, "selectionchange", () => {
+			if (this.contentNode) tintCapitals(this.contentNode);
 		});
 
 		// iOS can kill a backgrounded app without closing its views, so `onClose`
@@ -1084,6 +1253,7 @@ export class ReaderView extends ItemView {
 			this.registerDomEvent(document, "focusin", () => {
 				if (isTextInputFocused()) this.freezeSpreadHeight();
 				this.syncPaneChrome();
+				this.syncScrim();
 			});
 			// focusout fires before focus lands anywhere, so the settled state is
 			// only readable a tick later.
@@ -1104,13 +1274,17 @@ export class ReaderView extends ItemView {
 		this.escScope.register(null, null, (_evt, ctx) => {
 			if (ctx.key !== "Escape") return;
 			if (this.isGlossActive()) this.dismissGloss();
+			else if (this.pane.closeNoteEditor()) return false;
 			else if (this.searchOpen) this.toggleBookSearch(false);
 			else if (this.tocOpen) this.toggleToc();
 			else if (this.pane.isOpen) this.pane.toggle();
 			else return;
 			return false; // consumed — keymap preventDefaults and stops here
 		});
+		this.registerEvent(this.app.workspace.on("layout-change", () => this.scheduleVisibilitySync()));
+		this.registerEvent(this.app.workspace.on("css-change", () => this.paintCapitals()));
 		this.registerEvent(this.app.workspace.on("active-leaf-change", () => {
+			this.scheduleVisibilitySync();
 			this.syncEscScope();
 			// The immersive class lives on the body, so switching to a note must
 			// hand the navbar back rather than leave it hidden over someone else's
@@ -1145,6 +1319,7 @@ export class ReaderView extends ItemView {
 			}
 			if (!typing && e.key === "ArrowRight") void this.advance();
 			if (!typing && e.key === "ArrowLeft") void this.retreat();
+			if (!typing && this.stacked) this.turnByKey(e);
 			if (!typing && (e.key === "t" || e.key === "h" || e.key === "s" || e.key === "b")
 				&& !e.ctrlKey && !e.metaKey && !e.altKey) {
 				// preventDefault matters for `s`: the toggle focuses the search
@@ -1226,9 +1401,17 @@ export class ReaderView extends ItemView {
 		this.clearAdjacentMute();
 		this.resizeObserver?.disconnect();
 		this.resizeObserver = null;
+		this.cutObserver?.disconnect();
+		this.cutObserver = null;
+		this.capitalWatcher?.disconnect();
+		this.capitalWatcher = null;
 		this.statusBarObserver?.disconnect();
 		this.statusBarObserver = null;
 		if (this.resizeTimer !== null) window.clearTimeout(this.resizeTimer);
+		if (this.adjacentMountTimer !== null) window.clearTimeout(this.adjacentMountTimer);
+		this.adjacentMountTimer = null;
+		if (this.hiddenReleaseTimer !== null) window.clearTimeout(this.hiddenReleaseTimer);
+		this.hiddenReleaseTimer = null;
 		if (this.chromeHideTimer !== null) window.clearTimeout(this.chromeHideTimer);
 		this.chromeHideTimer = null;
 		if (this.mobilePagesTimer !== null) window.clearTimeout(this.mobilePagesTimer);
@@ -1243,6 +1426,8 @@ export class ReaderView extends ItemView {
 		this.contentEl.removeClass("tmr-chrome-visible");
 		if (Platform.isMobile) {
 			document.body.removeClass("tmr-immersive");
+			const active = this.app.workspace.getActiveViewOfType(ReaderView);
+			if (!active || active === this) ReaderView.clearNavbarFill();
 			// Unconditional, not phone-gated: a no-op where we never hid it, and
 			// the one place a stuck status bar could outlive the reader.
 			ReaderView.setStatusBarHidden(false);
@@ -1264,9 +1449,65 @@ export class ReaderView extends ItemView {
 		this.contentEl.empty();
 	}
 
+	/** Visibility settles after the workspace event that changes it. */
+	private scheduleVisibilitySync(): void {
+		window.requestAnimationFrame(() => this.syncHiddenRelease());
+	}
+
+	/** A tab hidden for HIDDEN_RELEASE_DELAY_MS gives back its book, and reopens
+	 *  through the normal load path (stored page counts, saved anchor) when shown. */
+	private syncHiddenRelease(): void {
+		if (this.containerEl.isShown()) {
+			if (this.hiddenReleaseTimer !== null) window.clearTimeout(this.hiddenReleaseTimer);
+			this.hiddenReleaseTimer = null;
+			if (this.released) void this.restoreReleased();
+			return;
+		}
+		if (!this.book || this.released || this.hiddenReleaseTimer !== null) return;
+		this.hiddenReleaseTimer = window.setTimeout(() => {
+			this.hiddenReleaseTimer = null;
+			void this.runLayoutPass(async () => this.releaseHidden());
+		}, HIDDEN_RELEASE_DELAY_MS);
+	}
+
+	private canReleaseHidden(): boolean {
+		return !!this.book && !!this.currentFile && this.units.length > 0 && !this.released
+			&& !this.containerEl.isShown() && !this.isGlossActive() && !this.pane.isOpen
+			&& this.pane.activeConversationIdx === -1 && !this.queuedExchangesRunning
+			&& !this.savedHighlights.some((h) => h.livePhase);
+	}
+
+	private releaseHidden(): void {
+		if (!this.canReleaseHidden()) {
+			if (this.book && !this.released) this.syncHiddenRelease();
+			return;
+		}
+		const book = this.book;
+		this.resetViewState();
+		if (book) revokeImageUrls(book);
+		this.book = null;
+		this.released = true;
+		this.renderShell();
+	}
+
+	private restoreReleased(): Promise<void> {
+		const file = this.currentFile;
+		if (this.restoring) return this.restoring;
+		if (!this.released || !file) return Promise.resolve();
+		this.released = false;
+		this.restoring = this.loadFile(file, this.savedStart(file.path))
+			.finally(() => { this.restoring = null; });
+		return this.restoring;
+	}
+
 	async setState(state: unknown, result: ViewStateResult): Promise<void> {
 		const s = (state ?? {}) as ReaderViewState;
 		const filePath = s.state?.file ?? s.file;
+		if (filePath && (this.released || this.restoring) && this.currentFile?.path === filePath) {
+			await this.restoreReleased();
+			await super.setState(state, result);
+			return;
+		}
 		if (filePath) {
 			const incomingUnit = s.state?.unitIndex ?? s.unitIndex;
 			const incomingSpread = s.state?.spread ?? s.spread;
@@ -1291,8 +1532,8 @@ export class ReaderView extends ItemView {
 				// — trusting the ?? 0 fallback there would throw the reader
 				// back to the cover after the user has navigated into the book.
 				const hasPosition = incomingUnit !== undefined || incomingSpread !== undefined;
-				if (hasPosition) {
-					await this.mountCurrentUnit(savedUnitIndex, savedSpread, false);
+				if (hasPosition && this.units.length) {
+					await this.mountPlace({ ...storedPos, unitIndex: savedUnitIndex, spread: savedSpread, frontMatter: true });
 				}
 				await super.setState(state, result);
 				return;
@@ -1324,7 +1565,7 @@ export class ReaderView extends ItemView {
 			const node = this.app.vault.getAbstractFileByPath(filePath);
 			if (node instanceof TFile) {
 				this.currentFile = node;
-				await this.loadFile(node, { unitIndex: savedUnitIndex, spread: savedSpread, anchor: storedPos?.anchor });
+				await this.loadFile(node, { unitIndex: savedUnitIndex, spread: savedSpread, pages: storedPos?.pages, anchor: storedPos?.anchor, frontMatter: storedPos?.frontMatter, spine: storedPos?.spine });
 			}
 		}
 		await super.setState(state, result);
@@ -1387,6 +1628,97 @@ export class ReaderView extends ItemView {
 		this.pane.syncTheme();
 		this.updateTocFooter();
 		window.requestAnimationFrame(() => this.renderSavedHighlights());
+		this.paintCapitals();
+	}
+
+	private bookCapitals(path: string) {
+		const s = this.plugin.settings;
+		const kept = this.keptCapital?.path === path ? this.keptCapital.family : null;
+		const capitals = resolveCapitals(s.capitalsByBook[path], s, path, kept);
+		this.keptCapital = { path, family: capitals.family };
+		return capitals;
+	}
+
+	private adoptCapitals(): void {
+		const { layout, family } = this.bookCapitals(this.currentFile?.path ?? "");
+		this.capitalLayout = layout;
+		this.capitalFamily = family;
+		this.contentEl.toggleClass("tmr-caps-off", layout === "off");
+		this.capitalWatcher?.disconnect();
+		this.capitalWatcher = null;
+	}
+
+	/** A family change only repaints; a layout change moves line breaks, so the book reloads at its saved place. */
+	syncCapitals(): void {
+		const file = this.currentFile;
+		if (!file) return;
+		const next = this.bookCapitals(file.path);
+		if (next.layout === this.capitalLayout) {
+			if (next.family !== this.capitalFamily) {
+				this.capitalFamily = next.family;
+				this.paintCapitals();
+			}
+			return;
+		}
+		if (!this.book || this.released || this.restoring) {
+			this.adoptCapitals();
+			return;
+		}
+		this.reloadInPlace(file);
+	}
+
+	syncPageFlow(): void {
+		this.syncStacked();
+		const file = this.currentFile;
+		if (!file || !this.book || this.released || this.restoring) return;
+		if (verticalPagesOn(this.app) !== this.verticalPages) this.reloadInPlace(file);
+	}
+
+	private syncStacked(): void {
+		const stacked = stackedSpreadsOn(this.app);
+		if (stacked === this.stacked) return;
+		this.stacked = stacked;
+		this.contentEl.toggleClass("tmr-stacked", stacked);
+		this.syncSlide();
+		this.updateAdjacentMute();
+	}
+
+	private syncSlide(): void {
+		if (this.slide) this.removeChild(this.slide);
+		this.slide = this.stacked && this.spreadEl && this.contentNode
+			? this.addChild(new SpreadSlide(this.spreadEl, this.contentNode))
+			: null;
+		this.slide?.prepare();
+	}
+
+	private reloadInPlace(file: TFile): void {
+		this.flushPositionSave();
+		void this.loadFile(file, this.savedStart(file.path));
+	}
+
+	private savedStart(path: string): StartPosition {
+		const pos = this.plugin.settings.bookPositions[path];
+		return { unitIndex: pos?.unitIndex ?? 0, spread: pos?.spread ?? 0, pages: pos?.pages, anchor: pos?.anchor, frontMatter: pos?.frontMatter, spine: pos?.spine };
+	}
+
+	private paintCapitals(): void {
+		const family = this.capitalFamily;
+		const path = this.currentFile?.path;
+		if (this.capitalLayout !== "ornate" || !family || !path) return;
+		const { tmrMode, tmrTheme } = this.plugin.settings;
+		const mode = tmrMode === "3c" ? "3c" : "theme";
+		const theme = mode === "3c" ? tmrTheme : document.body.hasClass("theme-light") ? "light" : "dark";
+		const styleFor = (span: HTMLElement) => {
+			const spine = span.closest<HTMLElement>(".tmr-spine-item")?.dataset.spineIndex;
+			return capitalStyleFor(family, path, Number(spine ?? 0));
+		};
+		for (const host of [this.contentNode, this.prevHost, this.nextHost]) {
+			if (host) void paintCapitals(host, { renderer: capitalRenderer(), styleFor, theme, mode });
+		}
+		if (this.contentNode) {
+			this.capitalWatcher ??= new CapitalWatcher(this.spreadEl ?? null);
+			this.capitalWatcher.watch(this.contentNode);
+		}
 	}
 
 	private updateTocFooter(): void {
@@ -1407,6 +1739,10 @@ export class ReaderView extends ItemView {
 		this.tocOpen = false;
 		const root = this.contentEl;
 		root.empty();
+		this.removeChild(this.shell);
+		this.shell = this.addChild(new Component());
+		this.measurementSpreadEl = null;
+		this.measurementContentEl = null;
 		root.addClass("tmr-root");
 		// Before the first paint, so the book is measured at its final text size
 		// rather than laid out at Obsidian's and repaginated a frame later.
@@ -1430,7 +1766,7 @@ export class ReaderView extends ItemView {
 		const tocToggle = root.createEl("button", { cls: "tmr-toc-toggle" });
 		setIcon(tocToggle, "table-of-contents");
 		tocToggle.ariaLabel = "Table of contents";
-		this.registerDomEvent(tocToggle, "click", () => this.toggleToc());
+		this.shell.registerDomEvent(tocToggle, "click", () => this.toggleToc());
 
 		// Paired with the Highlights toggle in the right corner: a bookmark is
 		// an annotation, so it belongs beside the annotation surface rather
@@ -1438,7 +1774,7 @@ export class ReaderView extends ItemView {
 		const bookmarkToggle = root.createEl("button", { cls: "tmr-bookmark-toggle" });
 		setIcon(bookmarkToggle, BOOKMARK_MODE.icon);
 		bookmarkToggle.ariaLabel = "Bookmark this page";
-		this.registerDomEvent(bookmarkToggle, "click", () => void this.toggleBookmark());
+		this.shell.registerDomEvent(bookmarkToggle, "click", () => void this.toggleBookmark());
 		this.bookmarkToggleEl = bookmarkToggle;
 
 		// Page-turn affordances: floating chevrons at the far edges, revealed on
@@ -1447,12 +1783,17 @@ export class ReaderView extends ItemView {
 		const prevPage = root.createEl("button", { cls: "tmr-page-nav tmr-page-nav-prev" });
 		setIcon(prevPage, "chevron-left");
 		prevPage.ariaLabel = "Previous page";
-		this.registerDomEvent(prevPage, "click", () => void this.retreat());
+		this.shell.registerDomEvent(prevPage, "click", () => void this.retreat());
 
 		const nextPage = root.createEl("button", { cls: "tmr-page-nav tmr-page-nav-next" });
 		setIcon(nextPage, "chevron-right");
 		nextPage.ariaLabel = "Next page";
-		this.registerDomEvent(nextPage, "click", () => void this.advance());
+		this.shell.registerDomEvent(nextPage, "click", () => void this.advance());
+		// A clicked button keeps focus, and turnByKey leaves a focused button its keys.
+		// `detail` is 0 when the click came from the keyboard, whose place must hold.
+		this.shell.registerDomEvent(root, "click", (e: MouseEvent) => {
+			if (e.detail) (e.target as Element).closest<HTMLElement>(".tmr-root > button")?.blur();
+		});
 
 		const tocPanel = root.createDiv({ cls: "tmr-toc" });
 		// Closed slide-in panels are translated off-canvas but stay rendered
@@ -1465,7 +1806,7 @@ export class ReaderView extends ItemView {
 		this.tocTitleEl = tocHeader.createSpan({ cls: "tmr-toc-title", text: "Contents" });
 		const tocClose = tocHeader.createEl("button", { cls: "tmr-pane-hdr-btn tmr-toc-close" });
 		setIcon(tocClose, "x");
-		this.registerDomEvent(tocClose, "click", () => this.toggleToc());
+		this.shell.registerDomEvent(tocClose, "click", () => this.toggleToc());
 		this.tocListEl = tocPanel.createDiv({ cls: "tmr-toc-list" });
 
 		const tocFooter = tocPanel.createDiv({ cls: "tmr-toc-footer" });
@@ -1474,12 +1815,12 @@ export class ReaderView extends ItemView {
 		const helpBtn = tocFooter.createEl("button", { cls: "tmr-toc-help-btn" });
 		setIcon(helpBtn, "circle-help");
 		helpBtn.ariaLabel = "How to use the reader";
-		this.registerDomEvent(helpBtn, "click", () => new HelpModal(this.app, this.plugin.settings).open());
+		this.shell.registerDomEvent(helpBtn, "click", () => new HelpModal(this.app, this.plugin.settings).open());
 		const modeBtn = tocFooter.createEl("button", { cls: "tmr-toc-mode-btn" });
 		modeBtn.appendChild(sanitizeHTMLToDom(LOGO_3C_SVG));
-		this.registerDomEvent(modeBtn, "click", () => void this.toggleTmrMode());
+		this.shell.registerDomEvent(modeBtn, "click", () => void this.toggleTmrMode());
 		const themeBtn = tocFooter.createEl("button", { cls: "tmr-toc-theme-btn" });
-		this.registerDomEvent(themeBtn, "click", async () => {
+		this.shell.registerDomEvent(themeBtn, "click", async () => {
 			this.plugin.settings.tmrTheme = this.plugin.settings.tmrTheme === "dark" ? "light" : "dark";
 			await this.plugin.saveSettings();
 		});
@@ -1487,7 +1828,7 @@ export class ReaderView extends ItemView {
 		this.makePaneResizable(tocPanel, "right");
 
 		const tocBackdrop = root.createDiv({ cls: "tmr-toc-backdrop" });
-		this.registerDomEvent(tocBackdrop, "click", () => this.toggleToc());
+		this.shell.registerDomEvent(tocBackdrop, "click", () => this.toggleToc());
 
 		// Book search — one morphing element (the library-search pattern): a
 		// ghost icon button beside the Highlights toggle that expands leftward
@@ -1514,10 +1855,10 @@ export class ReaderView extends ItemView {
 		this.searchOpen = false;
 		this.searchQuery = "";
 		this.searchHits = [];
-		this.registerDomEvent(searchBar, "click", () => {
+		this.shell.registerDomEvent(searchBar, "click", () => {
 			if (!this.searchOpen) this.toggleBookSearch(true);
 		});
-		this.registerDomEvent(this.searchInputEl, "input", () => {
+		this.shell.registerDomEvent(this.searchInputEl, "input", () => {
 			const value = this.searchInputEl?.value ?? "";
 			if (this.searchDebounce !== null) window.clearTimeout(this.searchDebounce);
 			this.searchDebounce = window.setTimeout(() => {
@@ -1530,7 +1871,7 @@ export class ReaderView extends ItemView {
 		// the field; ↑/↓ move a virtual active row, Enter jumps to it (first
 		// result when nothing is focused yet). preventDefault keeps the arrows
 		// from moving the text caret.
-		this.registerDomEvent(this.searchInputEl, "keydown", (e: KeyboardEvent) => {
+		this.shell.registerDomEvent(this.searchInputEl, "keydown", (e: KeyboardEvent) => {
 			if (e.key === "ArrowDown" || e.key === "ArrowUp") {
 				e.preventDefault();
 				this.moveSearchActive(e.key === "ArrowDown" ? 1 : -1);
@@ -1542,7 +1883,7 @@ export class ReaderView extends ItemView {
 		});
 		// The × clears a non-empty query; on an empty one it collapses the bar
 		// (the mock's × is the expanded bar's only affordance).
-		this.registerDomEvent(searchClear, "click", (e: MouseEvent) => {
+		this.shell.registerDomEvent(searchClear, "click", (e: MouseEvent) => {
 			e.stopPropagation();
 			// On touch the × is the only way out of search, and clear-then-close
 			// spends the first tap on something that looks like nothing happened.
@@ -1559,7 +1900,7 @@ export class ReaderView extends ItemView {
 		});
 		// Delegated row clicks — rows re-render per keystroke, so a single
 		// listener on the host instead of one per row.
-		this.registerDomEvent(this.searchResultsEl, "click", (e: MouseEvent) => {
+		this.shell.registerDomEvent(this.searchResultsEl, "click", (e: MouseEvent) => {
 			const row = (e.target as Element).closest<HTMLElement>(".tmr-book-search-row");
 			const idx = row ? parseInt(row.dataset.hitIdx ?? "", 10) : NaN;
 			const hit = Number.isNaN(idx) ? undefined : this.searchHits[idx];
@@ -1574,6 +1915,25 @@ export class ReaderView extends ItemView {
 		this.spreadEl = root.createDiv({ cls: "tmr-spread tmr-hidden" });
 		this.contentNode = this.spreadEl.createDiv({ cls: "tmr-content" });
 		this.syncSpreadLayoutMode(this.spreadEl);
+		if (this.pageSettler) this.removeChild(this.pageSettler);
+		this.pageSettler = this.verticalPages
+			? this.addChild(new PageSettler(this.spreadEl, this.contentNode, {
+				selecting: () => !this.isExtending && this.holdsSelection(),
+				page: () => this.currentSpread,
+				canTurn: (direction) => this.canTurn(direction),
+				turn: (direction) => {
+					this.clearAfterSwipe();
+					void (direction > 0 ? this.advance() : this.retreat());
+				},
+				arrive: (page) => this.arriveAtPage(page),
+				scrolledOn: () => {
+					if (!this.glossSurface.inputOpen || this.glossSurface.inputAwaitingFocus) this.raiseGlossForSelection();
+				},
+				wordAfter: (range) => this.rectAfterSelectionEnd(range),
+			}))
+			: null;
+
+		this.syncSlide();
 
 		this.cacheHost = root.createDiv({ cls: "tmr-hidden" });
 		this.prevHost = this.cacheHost.createDiv();
@@ -1596,10 +1956,10 @@ export class ReaderView extends ItemView {
 		// the reference two-step (handleReferenceTap), so leaving this registered
 		// would race it with a synthesised hover.
 		if (!Platform.isMobile) {
-			this.registerDomEvent(this.spreadEl, "mouseover", (e: MouseEvent) => {
+			this.shell.registerDomEvent(this.spreadEl, "mouseover", (e: MouseEvent) => {
 				this.showReferenceTooltip(e);
 			});
-			this.registerDomEvent(this.spreadEl, "mouseout", (e: MouseEvent) => {
+			this.shell.registerDomEvent(this.spreadEl, "mouseout", (e: MouseEvent) => {
 				const to = e.relatedTarget as Element | null;
 				const leavingLink = (e.target as Element | null)?.closest("a[href]") as HTMLAnchorElement | null;
 				if (leavingLink && to?.closest("a[href]") === leavingLink) return;
@@ -1619,15 +1979,19 @@ export class ReaderView extends ItemView {
 		// fires without a pointer to leave with. The tap grammar replaces it:
 		// see handleHighlightClick.
 		if (!Platform.isMobile) {
-			this.registerDomEvent(this.spreadEl, "mousemove", (e: MouseEvent) => {
+			this.shell.registerDomEvent(this.spreadEl, "mousemove", (e: MouseEvent) => {
 				this.handleAnnotationHover(e);
 			});
-			this.registerDomEvent(this.spreadEl, "mouseleave", () => {
+			this.shell.registerDomEvent(this.spreadEl, "mouseleave", () => {
 				this.hideAnnotationPreview();
 			});
 		}
 
-		this.registerDomEvent(this.spreadEl, "click", (e: MouseEvent) => {
+		this.shell.registerDomEvent(this.spreadEl, "click", (e: MouseEvent) => {
+			if (Platform.isMobile && this.isExtending) {
+				e.preventDefault();
+				return;
+			}
 			// Saved-highlight rects sit at z-index: 0 with pointer-events: none,
 			// so the click target is the underlying paragraph. Hit-test the
 			// pointer against the rendered rects: if it lands on an AI-bearing
@@ -1675,9 +2039,11 @@ export class ReaderView extends ItemView {
 		let swipeAccum = 0;
 		let swipeArmed = true;
 		let swipeIdleTimer: number | null = null;
-		this.registerDomEvent(this.spreadEl, "wheel", (e: WheelEvent) => {
+		this.shell.registerDomEvent(this.spreadEl, "wheel", (e: WheelEvent) => {
+			if (this.verticalPages) return;
 			// Keep navigation transform-driven; native wheel scrolling causes horizontal drift.
 			e.preventDefault();
+			if (this.stacked) return;
 			if (Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return;
 			// Full stop resets everything (belt-and-braces with the floor re-arm).
 			if (swipeIdleTimer !== null) window.clearTimeout(swipeIdleTimer);
@@ -1702,10 +2068,24 @@ export class ReaderView extends ItemView {
 			if (dir > 0) void this.advance();
 			else void this.retreat();
 		});
-		this.registerDomEvent(this.spreadEl, "mousedown", (e: MouseEvent) => {
+		const spread = this.spreadEl;
+		const wheel = new WheelTurns(() => this.getZoomFactor());
+		// On the root, so nothing over the text swallows part of a swipe.
+		this.shell.registerDomEvent(root, "wheel", (e: WheelEvent) => {
+			if (!this.stacked || this.spreadEl !== spread || e.ctrlKey) return;
+			if (e.target !== root && !spread.contains(e.target as Node)) return;
+			const direction = wheel.read(e);
+			if (direction) void (direction > 0 ? this.advance() : this.retreat());
+		}, { passive: true });
+		this.shell.registerDomEvent(this.spreadEl, "mousedown", (e: MouseEvent) => {
 			this.selectingFromSpread = e.button === 0;
+			this.dragPoints = [{ x: e.clientX, y: e.clientY }];
 		});
-		this.registerDomEvent(this.spreadEl, "mouseup", () => this.raiseGlossForSelection());
+		this.shell.registerDomEvent(this.spreadEl, "mouseup", (e: MouseEvent) => {
+			this.dragPoints.push({ x: e.clientX, y: e.clientY });
+			this.raiseGlossForSelection();
+		});
+		if (Platform.isMobile) this.shell.registerDomEvent(this.spreadEl, "dblclick", (e: MouseEvent) => selectCapitalWord(e.target));
 
 		// Touch page-turn zones (Phase C). Two full-height strips at the left and
 		// right edges turn pages; everything between them toggles the chrome.
@@ -1721,20 +2101,24 @@ export class ReaderView extends ItemView {
 		// spread so the strips genuinely reach the screen edges, and it fires on
 		// `click` (not `pointerup`) so the spread's own handler below has
 		// already claimed link and highlight taps via preventDefault.
-		this.registerDomEvent(root, "pointerdown", (e: PointerEvent) => {
+		this.shell.registerDomEvent(root, "pointerdown", (e: PointerEvent) => {
 			this.tapStart = { x: e.clientX, y: e.clientY, t: Date.now() };
 			const sel = window.getSelection();
 			this.tapDismisses = this.glossSurface.barVisible || !!(sel && !sel.isCollapsed);
 		});
-		this.registerDomEvent(root, "click", (e: MouseEvent) => {
+		this.shell.registerDomEvent(root, "click", (e: MouseEvent) => {
 			const start = this.tapStart;
 			const dismissing = this.tapDismisses;
 			this.tapStart = null;
 			this.tapDismisses = false;
-			if (!Platform.isMobile || !start || e.defaultPrevented) return;
+			if (!Platform.isMobile || !start || (e.defaultPrevented && !this.isExtending)) return;
 			if (Date.now() - start.t > ReaderView.TAP_MAX_MS) return;
 			if (Math.abs(e.clientX - start.x) > ReaderView.TAP_SLOP_PX) return;
 			if (Math.abs(e.clientY - start.y) > ReaderView.TAP_SLOP_PX) return;
+			if (this.isExtending) {
+				this.extendTap(e);
+				return;
+			}
 			// After the drag tests: a selection-handle drag is discarded, not consumed.
 			if (dismissing) return;
 			this.handleReaderTap(e);
@@ -1752,7 +2136,7 @@ export class ReaderView extends ItemView {
 		// The dot marks the return point on the bar and clicking it returns there.
 		// It lives and dies with the pill (see registerReadingTurn) — there is no
 		// state where one is on screen without the other.
-		this.registerDomEvent(backMarker, "click", (e) => {
+		this.shell.registerDomEvent(backMarker, "click", (e) => {
 			e.stopPropagation();
 			void this.goBack();
 		});
@@ -1760,14 +2144,14 @@ export class ReaderView extends ItemView {
 		const backIcon = backBtn.createSpan({ cls: "tmr-progress-back-icon" });
 		setIcon(backIcon, "redo-2");
 		backBtn.createSpan({ cls: "tmr-progress-back-label", text: "Back" });
-		this.registerDomEvent(backBtn, "click", (e) => {
+		this.shell.registerDomEvent(backBtn, "click", (e) => {
 			e.stopPropagation();
 			void this.goBack();
 		});
 		this.progressTipEl = this.progressBarEl.createDiv({ cls: "tmr-progress-tooltip tmr-hidden" });
-		this.registerDomEvent(this.progressBarEl, "mousedown", (e) => this.onProgressMouseDown(e));
-		this.registerDomEvent(this.progressBarEl, "mousemove", (e) => this.onProgressMouseMove(e));
-		this.registerDomEvent(this.progressBarEl, "mouseleave", () => {
+		this.shell.registerDomEvent(this.progressBarEl, "mousedown", (e) => this.onProgressMouseDown(e));
+		this.shell.registerDomEvent(this.progressBarEl, "mousemove", (e) => this.onProgressMouseMove(e));
+		this.shell.registerDomEvent(this.progressBarEl, "mouseleave", () => {
 			this.progressTipEl?.addClass("tmr-hidden");
 		});
 		this.globalPageEl = footer.createSpan({ cls: "tmr-global-page" });
@@ -1782,7 +2166,7 @@ export class ReaderView extends ItemView {
 	/** Drag-to-resize for this view's slide-in panes (TOC and Highlights).
 	 *  The reader's `contentEl` is the bound the pane must stay inside. */
 	private makePaneResizable(panel: HTMLElement, edge: "left" | "right"): void {
-		makePaneResizable(this, panel, edge, this.contentEl);
+		makePaneResizable(this.shell, panel, edge, this.contentEl);
 	}
 
 	toggleToc(): void {
@@ -1803,6 +2187,7 @@ export class ReaderView extends ItemView {
 			// focus (`t` is gated on `!typing`, and Escape closes the search
 			// before it reaches the ToC).
 			this.searchBarEl?.addClass("tmr-search-bar-hidden");
+			if (this.tocListEl) revealActiveTocRows(this.tocListEl);
 			window.requestAnimationFrame(() => {
 				const active = this.contentEl.querySelector(".tmr-toc-item.tmr-toc-active");
 				active?.scrollIntoView({ block: "center", behavior: "smooth" });
@@ -1864,22 +2249,12 @@ export class ReaderView extends ItemView {
 		this.tocListEl.empty();
 		if (this.tocTitleEl) this.tocTitleEl.setText(this.book.title);
 		this.toolbarBookEl?.setText(this.book.title);
-		this.renderTocItems(this.book.toc, this.tocListEl, 0);
+		renderTocTree(this.shell, this.tocListEl, this.book.toc, (href) => {
+			void this.navigateToTocHref(href);
+			this.toggleToc();
+		});
+		this.paintTocPages();
 		this.updateTocActive();
-	}
-
-	private renderTocItems(items: EpubTocItem[], container: HTMLElement, level: number): void {
-		for (const item of items) {
-			const el = container.createDiv({ cls: "tmr-toc-item", text: item.label });
-			el.dataset.href = item.href;
-			el.dataset.level = String(level);
-			el.style.paddingLeft = `${1 + level * 1.25}rem`;
-			this.registerDomEvent(el, "click", () => {
-				void this.navigateToTocHref(item.href);
-				this.toggleToc();
-			});
-			if (item.children.length > 0) this.renderTocItems(item.children, container, level + 1);
-		}
 	}
 
 	// ─── Book search (Phase 5 — see In-Book Search feature spec) ─────────────
@@ -2012,8 +2387,7 @@ export class ReaderView extends ItemView {
 			if (overlap) {
 				row.dataset.glossMode = overlap.mode;
 				const iconEl = row.createSpan({ cls: "tmr-book-search-row-icon" });
-				const modeMeta = GLOSS_MODES.find((m) => m.id === overlap.mode);
-				if (modeMeta) setIcon(iconEl, modeMeta.icon);
+				setIcon(iconEl, annotationMode(this.plugin.settings, overlap.mode).icon);
 			}
 			const rowBody = row.createDiv({ cls: "tmr-book-search-row-body" });
 			rowBody.createDiv({
@@ -2128,9 +2502,7 @@ export class ReaderView extends ItemView {
 		const section = this.sections[sectionIdx];
 		if (!section) return;
 		this.savePosition();
-		const targetUnitIdx = this.unitIndexBySection.get(section.id) ?? 0;
-		const spreadOffset = this.getSpreadOffsetInUnitBySectionId(this.units[targetUnitIdx], section.id);
-		await this.mountCurrentUnit(targetUnitIdx, spreadOffset);
+		if (!(await this.mountSection(sectionIdx))) return;
 		const prefix = hit.entry.text.slice(0, 48);
 		const resolvedId = this.offsetMap.findParaIdByPrefix(prefix, hit.entry.paraId) ?? hit.entry.paraId;
 		const entry = this.offsetMap.get(resolvedId);
@@ -2138,9 +2510,7 @@ export class ReaderView extends ItemView {
 		// across the column boundary reports the union of its fragments, whose
 		// `left` is always the page it *starts* on — so a hit in the tail landed
 		// a page before the word it had just found.
-		const rects = this.rectsForCharRange(resolvedId, hit.start, hit.end);
-		if (rects.length) this.scrollToX(rects[0].left);
-		else if (entry?.element) this.scrollToTarget(entry.element);
+		await this.land(() => this.rectsForCharRange(resolvedId, hit.start, hit.end)[0] ?? entry?.element.getBoundingClientRect());
 		// Flash on the next frame so the rects measure against settled layout
 		// (same reason renderSavedHighlights paints in rAF after a mount).
 		window.requestAnimationFrame(() => this.flashSearchMatch(resolvedId, hit));
@@ -2232,9 +2602,7 @@ export class ReaderView extends ItemView {
 		const section = this.sections[sectionIdx];
 		if (!section) return;
 		this.savePosition();
-		const targetUnitIdx = this.unitIndexBySection.get(section.id) ?? 0;
-		const spreadOffset = this.getSpreadOffsetInUnitBySectionId(this.units[targetUnitIdx], section.id);
-		await this.mountCurrentUnit(targetUnitIdx, spreadOffset);
+		if (!(await this.mountSection(sectionIdx))) return;
 
 		// After mount, resolve the paragraph by prefix (fall back to hint) and
 		// scroll the highlight into the visible spread.
@@ -2246,22 +2614,20 @@ export class ReaderView extends ItemView {
 			// paragraph that splits across the column boundary reports the union
 			// of its fragments, which always points at the page it *starts* on.
 			// A highlight in the tail therefore landed a page early.
-			const rects = this.savedHighlightRects(saved, resolvedId);
 			const entry = this.offsetMap.get(resolvedId);
-			if (rects.length) this.scrollToX(rects[0].left);
-			else if (entry?.element) this.scrollToTarget(entry.element);
+			await this.land(() => this.savedHighlightRects(saved, resolvedId)[0] ?? entry?.element.getBoundingClientRect());
 		}
 		if (closeHighlightsPanel && this.pane.isOpen) this.pane.toggle();
 	}
 
 	private async loadFile(file: TFile, initialPos?: StartPosition): Promise<void> {
 		this.resetViewState();
+		this.pageFlow = verticalPagesOn(this.app) ? VERTICAL : PAGED;
+		this.syncStacked();
 		this.renderShell();
-		if (file.extension === "epub") {
-			await this.loadEpub(async () => {
-				const data = await this.app.vault.readBinary(file);
-				return parseEpub(data);
-			}, initialPos);
+		this.adoptCapitals();
+		if (READER_EXTENSIONS.includes(file.extension)) {
+			await this.loadEpub(async () => parseBook(await this.app.vault.readBinary(file), file.extension), initialPos);
 		} else {
 			this.showError(`Unsupported file type: .${file.extension}`);
 		}
@@ -2278,13 +2644,23 @@ export class ReaderView extends ItemView {
 		this.sectionColumnCounts = [];
 		this.sectionStartSpreads = [];
 		this.unitStartSpreads = [];
+		this.countingId++;
+		this.countsReady = false;
+		this.looseCounts.clear();
 		this.spreadMeasureCache.clear();
+		this.sectionExtras.clear();
+		this.tocOffsets.clear();
+		this.printPages = undefined;
+		this.printMarks = [];
+		this.pace?.forgetPlace();
 		this.unitDomCache.clear();
 		this.lastPositionByBucket.clear();
 		this.currentSpread = 0;
 		this.currentUnitIndex = 0;
 		this.totalSpreads = 1;
 		this.posAnchor = null;
+		this.restoredAnchor = null;
+		this.unplaced = null;
 		this.previousPosition = null;
 		this.measurementBucketKey = "";
 		this.mountedUnitKeys.prev = "";
@@ -2309,11 +2685,14 @@ export class ReaderView extends ItemView {
 		try {
 			if (this.book) revokeImageUrls(this.book);
 			this.book = await parse();
+			await this.loadStoredMeasures();
+			if (this.printPages === undefined) this.printPages = await findPrintPages(this.book);
 			// Remove loading element before measuring so the spread gets full
 			// flex height — otherwise .tmr-loading (also flex:1) steals half
 			// the vertical space, inflating measured spread counts.
 			this.contentEl.querySelector(".tmr-loading")?.remove();
 			// Ensure body font is loaded before any canvas-based text measurement.
+			await loadCyrillicFaces();
 			await document.fonts.ready;
 			// Important: keep spread in layout while measuring section pagination.
 			this.spreadEl?.removeClass("tmr-hidden");
@@ -2326,31 +2705,47 @@ export class ReaderView extends ItemView {
 			// rebuilds, so a sidebar toggle during load queues behind it instead
 			// of interleaving with it.
 			await this.runLayoutPass(async () => {
-				await this.waitForStableGeometry();
-				// The pass can resume long after it started (rAF suspends while
-				// the window is occluded) — the view may have been torn down in
-				// the meantime. Building against a dead DOM yields NaN geometry.
-				if (!this.spreadEl?.isConnected) return;
+				// The segments change the progress bar's height, so they must exist
+				// before the bucket is read or the open measures the book twice.
+				this.buildSectionIndex();
+				this.buildProgressSegments();
+				// So does the room the phone's bar takes under the page.
+				this.layoutMobileProgress();
 				this.layoutMode = this.resolveLayoutMode();
 				this.syncSpreadLayoutMode(this.spreadEl);
-				// Capture the bucket from the same geometry the measurements are
-				// about to use. If geometry shifts mid-build, the queued resize
-				// pass sees a different live bucket and rebuilds cleanly.
-				this.measurementBucketKey = this.getLayoutBucketKey();
-				this.buildSectionIndex();
-				await this.buildRenderUnits();
+				// Only the reader's own chapter is counted before the page shows, so a pane still
+				// moving costs little: it ends in a resize pass like any other.
+				if (!this.hasSize()) await this.waitForStableGeometry();
+				const start = initialPos ?? { unitIndex: 0, spread: 0 };
+				for (let settled = false; ; settled = true) {
+					// The pass can resume long after it started (rAF suspends while
+					// the window is occluded) — the view may have been torn down in
+					// the meantime. Building against a dead DOM yields NaN geometry.
+					if (!this.spreadEl?.isConnected) return;
+					this.layoutMode = this.resolveLayoutMode();
+					this.syncSpreadLayoutMode(this.spreadEl);
+					this.measurementBucketKey = this.getLayoutBucketKey();
+					this.looseCounts.clear();
+					await this.countPlace(start);
+					if (settled || this.getLayoutBucketKey() === this.measurementBucketKey) break;
+					await this.waitForStableGeometry();
+				}
+				this.assembleUnits();
+				if (this.countsReady) this.storeMeasures(this.measurementBucketKey);
 				await this.loadSavedHighlights();
 				this.pane.restoreTab();
 				if (!this.spreadEl?.isConnected) return; // torn down mid-build
-				if (initialPos?.anchor && await this.mountAtAnchor(initialPos.anchor)) return;
-				const startUnit = Math.min(initialPos?.unitIndex ?? 0, Math.max(0, this.units.length - 1));
-				const startSpread = initialPos?.spread ?? 0;
-				await this.mountCurrentUnit(startUnit, startSpread, false);
+				this.restoredAnchor = start.anchor ?? null;
+				if (start.anchor && await this.mountAtAnchor(start.anchor)) return;
+				this.restoredAnchor = null;
+				if (!this.hasSize()) this.unplaced = start;
+				await this.mountPlace(start);
 			});
 			this.renderToc();
 			this.buildProgressSegments();
 			this.updateProgress();
 			this.showSpread();
+			void this.countRest();
 			// Not awaited: answering a queued exchange is a network round-trip,
 			// and the book is already readable. It repaints itself when it lands.
 			void this.processQueuedExchanges();
@@ -2373,6 +2768,93 @@ export class ReaderView extends ItemView {
 	}
 
 	// ─── REGION: Section & Unit Modeling ─────────────────────────────────────
+	/** Page counts survive between opens in this device's local storage, keyed by
+	 *  layout bucket. The stamp ties them to this exact book file and plugin build. */
+	private measureStorageKey(path: string): string {
+		return `tmr-measures:${path}`;
+	}
+
+	private async measurementStamp(): Promise<string> {
+		const file = this.currentFile;
+		if (!file) return "";
+		const dir = this.plugin.manifest.dir;
+		const adapter = this.app.vault.adapter;
+		const mtime = async (name: string) => (dir ? (await adapter.stat(`${dir}/${name}`))?.mtime ?? 0 : 0);
+		return [this.plugin.manifest.version, await mtime("main.js"), await mtime("styles.css"), file.stat.mtime, file.stat.size, this.capitalLayout].join(":");
+	}
+
+	private readStoredMeasures(path: string): StoredMeasures | null {
+		const stored = this.app.loadLocalStorage(this.measureStorageKey(path)) as StoredMeasures | null;
+		return stored && typeof stored.stamp === "string" && stored.buckets ? stored : null;
+	}
+
+	private async loadStoredMeasures(): Promise<void> {
+		this.storedMeasuresUnverified = false;
+		this.measureStamp = await this.measurementStamp().catch(() => "");
+		const path = this.currentFile?.path;
+		const stored = path && this.measureStamp ? this.readStoredMeasures(path) : null;
+		if (!stored || stored.stamp !== this.measureStamp) return;
+		this.printPages = stored.print;
+		for (const [bucket, sections] of Object.entries(stored.buckets)) {
+			for (const [id, [spreads, columns, extras]] of Object.entries(sections)) {
+				if (extras) this.sectionExtras.set(`${id}@${bucket}`, extras);
+				if (isMeasureCount(spreads) && isMeasureCount(columns)) this.spreadMeasureCache.set(`${id}@${bucket}`, { spreads, columns });
+			}
+		}
+		this.storedMeasuresUnverified = this.spreadMeasureCache.size > 0;
+	}
+
+	private hasSize(): boolean {
+		return !!this.spreadEl?.isConnected && this.spreadEl.clientWidth > 0 && this.spreadEl.clientHeight > 0;
+	}
+
+	/** Chapters not counted yet are left out, and counted when the book is next opened. */
+	private storeMeasures(bucket: string): void {
+		const path = this.currentFile?.path;
+		if (!path || !this.measureStamp || !bucket || this.getLayoutBucketKey() !== bucket) return;
+		const sections: StoredMeasures["buckets"][string] = {};
+		for (const section of this.sections) {
+			const measured = this.spreadMeasureCache.get(`${section.id}@${bucket}`);
+			if (!measured || !isMeasureCount(measured.spreads) || !isMeasureCount(measured.columns)) continue;
+			sections[section.id] = [measured.spreads, measured.columns, this.sectionExtras.get(`${section.id}@${bucket}`)];
+		}
+		const stored = this.readStoredMeasures(path);
+		const buckets = stored?.stamp === this.measureStamp ? stored.buckets : {};
+		delete buckets[bucket];
+		buckets[bucket] = sections;
+		const names = Object.keys(buckets);
+		for (const name of names.slice(0, Math.max(0, names.length - STORED_MEASURE_BUCKETS))) delete buckets[name];
+		this.app.saveLocalStorage(this.measureStorageKey(path), { stamp: this.measureStamp, buckets, print: this.printPages });
+	}
+
+	/** The first mounted unit is checked against a live count. A mismatch drops
+	 *  that unit's sections for this bucket; the rebuild re-measures and re-stores them. */
+	private async verifyStoredMeasures(unit: RenderUnit, token: number): Promise<void> {
+		if (!this.spreadEl || !this.contentNode || unit.singlePage || this.spreadEl.clientWidth <= 0) return;
+		this.storedMeasuresUnverified = false;
+		await this.waitForImages(this.contentNode, IMAGE_WAIT_CAP_MS);
+		if (token !== this.renderToken || !this.spreadEl || !this.contentNode) {
+			this.storedMeasuresUnverified = true;
+			return;
+		}
+		const { innerWidth, gap } = this.applyPagination(this.spreadEl, this.contentNode);
+		if (this.getSpreadCountForContent(this.contentNode, innerWidth, gap) === unit.spreadCount) return;
+		const bucket = this.measurementBucketKey;
+		for (const id of unit.sectionIds) this.spreadMeasureCache.delete(`${id}@${bucket}`);
+		this.measurementBucketKey = "";
+		this.queueResize();
+	}
+
+	private async waitForImages(root: HTMLElement, capMs?: number): Promise<void> {
+		const pending = Array.from(root.querySelectorAll("img")).filter((img) => !img.complete);
+		if (!pending.length) return;
+		const settled = Promise.all(pending.map((img) => new Promise<void>((resolve) => {
+			img.addEventListener("load", () => resolve(), { once: true });
+			img.addEventListener("error", () => resolve(), { once: true });
+		})));
+		await (capMs === undefined ? settled : Promise.race([settled, new Promise<void>((resolve) => window.setTimeout(resolve, capMs))]));
+	}
+
 	private buildSectionIndex(): void {
 		if (!this.book) return;
 		this.sections = bookSections(this.book);
@@ -2399,12 +2881,13 @@ export class ReaderView extends ItemView {
 		const w = rawW - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
 		const h = rawH - (parseFloat(cs.paddingTop) || 0) - (parseFloat(cs.paddingBottom) || 0);
 		const mode = this.resolveLayoutMode();
+		const flow = this.verticalPages ? "vertical" : mode;
 		const gap = Math.round(this.getColumnGap(mode));
 		// Appearance belongs in the key: text size, font and spacing change how much
 		// fits in a column without changing the pane, so without it every section
 		// would serve its stale spread count from the cache.
 		const appearance = this.appearanceSignature();
-		return `${Math.max(0, Math.round(w))}x${Math.max(0, Math.round(h))}@${mode}:${gap}:${appearance}`;
+		return `${Math.max(0, Math.round(w))}x${Math.max(0, Math.round(h))}@${flow}:${gap}:${appearance}`;
 	}
 
 	// Wait until the spread element's width and height remain unchanged for
@@ -2448,6 +2931,17 @@ export class ReaderView extends ItemView {
 		this.measurementContentEl = content;
 	}
 
+	/** `--tmr-side-pad`'s `100%` resolves against the containing block, which for the
+	 *  absolutely positioned host is the root's padding box, not the live spread's. */
+	private matchLivePadding(host: HTMLElement): void {
+		if (!this.spreadEl) return;
+		const cs = getComputedStyle(this.spreadEl);
+		host.style.paddingLeft = cs.paddingLeft;
+		host.style.paddingRight = cs.paddingRight;
+		host.style.paddingTop = cs.paddingTop;
+		host.style.paddingBottom = cs.paddingBottom;
+	}
+
 	private applyPagination(
 		spread: HTMLElement,
 		content: HTMLElement,
@@ -2458,6 +2952,10 @@ export class ReaderView extends ItemView {
 		const spreadWidth = spread.clientWidth > 0 ? this.layoutWidth(spread) : fallbackWidth;
 		const innerWidth = Math.max(100, spreadWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight));
 		const gap = this.getColumnGap(mode, spread);
+		if (this.verticalPages) {
+			this.cutVerticalPages(spread, content);
+			return { innerWidth, colWidth: innerWidth, gap };
+		}
 		// `innerWidth` comes from float padding math and can run a sub-pixel wider
 		// than the pixel-snapped `.tmr-content` box the columns actually live in
 		// (this divergence only shows up at fractional UI zoom). Compute the column
@@ -2476,10 +2974,102 @@ export class ReaderView extends ItemView {
 		return { innerWidth, colWidth, gap };
 	}
 
+	private get verticalPages(): boolean {
+		return this.pageFlow === VERTICAL;
+	}
+
+	private cutVerticalPages(spread: HTMLElement, content: HTMLElement): boolean {
+		const cs = getComputedStyle(spread);
+		const top = parseFloat(cs.paddingTop) || 0;
+		const bottom = parseFloat(cs.paddingBottom) || 0;
+		// A last line that only just misses the page may hang a little into the margin below it.
+		const lineHeight = parseFloat(getComputedStyle(content).lineHeight) || 0;
+		const foot = bottom - Math.min(bottom / 5, lineHeight * 0.35);
+		const height = spread.clientHeight - top - foot;
+		spread.style.setProperty("--tmr-page-top", `${top}px`);
+		spread.style.setProperty("--tmr-page-bottom", `${foot}px`);
+		spread.style.setProperty("--tmr-page-height", `${Math.max(0, height)}px`);
+		return this.pageFlow.cut(content, height);
+	}
+
+	/** Late images and fonts move lines after the pages were cut. */
+	private recutPages(): void {
+		const unit = this.getCurrentUnit();
+		// Between chapters the text on screen is not the current unit's.
+		if (!this.cutObserver) return;
+		if (!this.verticalPages || !this.spreadEl || !this.contentNode || !unit || this.spreadEl.clientHeight <= 0) return;
+		// A different bucket means a resize pass is on its way, and it rebuilds everything.
+		const bucket = this.measurementBucketKey;
+		if (this.getLayoutBucketKey() !== bucket) return;
+		const moved = this.cutVerticalPages(this.spreadEl, this.contentNode);
+		const count = this.pageFlow.pageCount(this.contentNode, 0);
+		if (!moved && count === unit.spreadCount) return;
+		if (count !== unit.spreadCount) {
+			const sectionIdx = this.sectionIndexById.get(unit.sectionIds[0]) ?? 0;
+			const columns = count > 1 ? 2 : 1;
+			unit.spreadCount = count;
+			this.sectionSpreadCounts[sectionIdx] = count;
+			this.spreadMeasureCache.set(`${unit.sectionIds[0]}@${bucket}`, { spreads: count, columns });
+			this.rebuildOffsets();
+			this.storeMeasures(bucket);
+		}
+		this.buildTocAnchorPageMap();
+		if (!this.holdsSelection() && !this.reland()) this.goToSpread(this.currentSpread, false);
+		this.renderSavedHighlights();
+		this.pageSettler?.refresh();
+	}
+
+	private watchPageCuts(unitEl: HTMLElement): void {
+		this.cutObserver?.disconnect();
+		if (!this.verticalPages) return;
+		this.cutObserver = new ResizeObserver(() => this.recutPages());
+		this.cutObserver.observe(unitEl);
+	}
+
+	private holdsSelection(): boolean {
+		if (this.isGlossActive()) return true;
+		const sel = window.getSelection();
+		return !!sel && !sel.isCollapsed && !!this.spreadEl?.contains(sel.anchorNode);
+	}
+
+	private turnByKey(e: KeyboardEvent): void {
+		if (e.ctrlKey || e.metaKey || e.altKey || (e.shiftKey && e.key !== " ")) return;
+		if (e.target instanceof Element && e.target.closest("button, a, select, summary")) return;
+		const direction = e.key === "ArrowDown" || e.key === "PageDown" ? 1
+			: e.key === "ArrowUp" || e.key === "PageUp" ? -1
+			: e.key === " " ? (e.shiftKey ? -1 : 1)
+			: 0;
+		if (!direction) return;
+		e.preventDefault();
+		void (direction > 0 ? this.advance() : this.retreat());
+	}
+
+	private clearAfterSwipe(): void {
+		this.hideAnnotationPreview();
+		this.hideTooltip();
+		if (!this.searchOpen && this.contentEl.hasClass("tmr-chrome-visible")) this.hideChrome();
+	}
+
+	private canTurn(direction: 1 | -1): boolean {
+		const unit = this.getCurrentUnit();
+		if (!unit) return false;
+		return direction > 0
+			? this.currentSpread < unit.spreadCount - 1 || this.currentUnitIndex < this.units.length - 1
+			: this.currentSpread > 0 || this.currentUnitIndex > 0;
+	}
+
+	/** A selection drag has carried the reader to another page. */
+	private arriveAtPage(page: number): void {
+		const unit = this.getCurrentUnit();
+		if (!unit || page === this.currentSpread || page >= unit.spreadCount) return;
+		this.recordSpread(page, true);
+		this.registerReadingTurn();
+	}
+
 	private getSpreadCountForContent(content: HTMLElement, pageWidth: number, gap: number): number {
 		const stride = pageWidth + gap;
 		if (stride <= 0) return 1;
-		return Math.max(1, Math.ceil(content.scrollWidth / stride));
+		return this.pageFlow.pageCount(content, stride);
 	}
 
 	private getColumnCountForContent(content: HTMLElement, colWidth: number): number {
@@ -2504,89 +3094,248 @@ export class ReaderView extends ItemView {
 		return ink.right - left <= colWidth + 1 ? 1 : 2;
 	}
 
-	private async measureSection(sectionIdx: number): Promise<{ spreads: number; columns: number; fromCache: boolean }> {
-		if (!this.book) return { spreads: 1, columns: 1, fromCache: false };
+	/** One chapter at a time, since they share the measuring column. Null when it was called
+	 *  off: by `goOn`, or because another book took this one's place. */
+	private measureSection(sectionIdx: number, goOn?: () => Promise<boolean>): Promise<SectionCount | null> {
+		const book = this.book;
+		const run = this.measuring.then(() => (book && book === this.book ? this.measureNow(book, sectionIdx, goOn) : null));
+		this.measuring = run.catch(() => null);
+		return run;
+	}
+
+	private async measureNow(book: EpubBook, sectionIdx: number, goOn?: () => Promise<boolean>): Promise<SectionCount | null> {
 		const section = this.sections[sectionIdx];
+		if (!section) return null;
 		const bucket = this.getLayoutBucketKey();
 		const key = `${section.id}@${bucket}`;
 		const cached = this.spreadMeasureCache.get(key);
-		if (cached) return { ...cached, fromCache: true };
+		if (cached) return cached;
 
 		this.ensureMeasurementNodes();
-		if (!this.measurementSpreadEl || !this.measurementContentEl) return { spreads: 1, columns: 1, fromCache: false };
+		const host = this.measurementSpreadEl;
+		const content = this.measurementContentEl;
+		if (!host || !content) return null;
+		const calledOff = async () => book !== this.book || content !== this.measurementContentEl || (goOn ? !(await goOn()) : false);
+
+		// Filled off the page: each frame drawn while a chapter or its pictures arrive
+		// would lay the whole chapter out again.
+		content.remove();
+		const filled = await renderSpineRange(book, section.startSpine, section.endSpine, content, goOn);
+		if (!filled) return null;
+		this.annotateItalicBlocks(content);
+		decorateChapterOpeners(content);
+		if (this.capitalLayout !== "ornate") stripCapitals(content);
+		await this.waitForImages(content, IMAGE_WAIT_CAP_MS);
+		if (await calledOff()) return null;
 
 		const width = (this.spreadEl && this.layoutWidth(this.spreadEl)) || this.contentEl.clientWidth;
 		const height = this.spreadEl?.clientHeight || this.contentEl.clientHeight;
-		this.measurementSpreadEl.style.width = `${Math.max(200, width)}px`;
-		this.measurementSpreadEl.style.height = `${Math.max(200, height)}px`;
-		this.measurementContentEl.empty();
-		await renderSpineRange(this.book, section.startSpine, section.endSpine, this.measurementContentEl);
-		this.annotateItalicBlocks(this.measurementContentEl);
-		this.syncSpreadLayoutMode(this.measurementSpreadEl);
-		const { innerWidth, colWidth, gap } = this.applyPagination(this.measurementSpreadEl, this.measurementContentEl);
-		const spreads = this.getSpreadCountForContent(this.measurementContentEl, innerWidth, gap);
+		host.style.width = `${Math.max(200, width)}px`;
+		host.style.height = `${Math.max(200, height)}px`;
+		// The page takes its size before the text goes in, or the text is laid out twice.
+		this.syncSpreadLayoutMode(host);
+		this.matchLivePadding(host);
+		host.appendChild(content);
+		const { innerWidth, colWidth, gap } = this.applyPagination(host, content);
+		const spreads = this.getSpreadCountForContent(content, innerWidth, gap);
 		// Column count only gates pairing/singlePage, which test `=== 1`; a
 		// multi-spread section can't be single-column, so skip its ink probe.
-		const columns = spreads > 1 ? 2 : this.getColumnCountForContent(this.measurementContentEl, colWidth);
+		const columns = spreads > 1 ? 2 : this.getColumnCountForContent(content, colWidth);
 		// Cache only if geometry held still across the measurement. The cache
 		// persists across resizes now, so a value measured mid-animation must
 		// not survive keyed against a bucket it doesn't represent.
 		if (this.getLayoutBucketKey() === bucket) {
 			this.spreadMeasureCache.set(key, { spreads, columns });
+			this.sectionExtras.set(key, {
+				words: countWords(content.textContent ?? ""),
+				toc: this.tocPagesIn(section, content, innerWidth + gap),
+			});
 		}
-		this.measurementContentEl.empty();
-		return { spreads, columns, fromCache: false };
+		content.empty();
+		this.releaseOffscreenImages();
+		return { spreads, columns };
 	}
 
-	private async buildRenderUnits(isStale?: () => boolean): Promise<void> {
-		if (!this.book) return;
+	private tocPagesIn(section: ReaderSection, content: HTMLElement, stride: number): Record<string, number> {
+		const pages: Record<string, number> = {};
+		const pageOf = this.pageFlow.pageOf(content, stride);
+		const walk = (items: EpubTocItem[]): void => {
+			for (const item of items) {
+				const [path, hash] = item.href.split("#", 2);
+				const spine = hash ? this.book?.spine.findIndex((s) => s.href === path) ?? -1 : -1;
+				if (spine >= section.startSpine && spine <= section.endSpine) {
+					const target = content.querySelector(`#${CSS.escape(`s${spine}-${hash}`)}`);
+					if (target) pages[item.href] = Math.max(0, pageOf(target.getBoundingClientRect()));
+				}
+				walk(item.children);
+			}
+		};
+		walk(this.book?.toc ?? []);
+		return pages;
+	}
+
+	private countOf(sectionIdx: number): SectionCount | undefined {
+		const id = this.sections[sectionIdx]?.id;
+		return id === undefined ? undefined : this.spreadMeasureCache.get(`${id}@${this.measurementBucketKey}`) ?? this.looseCounts.get(id);
+	}
+
+	private async countSection(sectionIdx: number): Promise<SectionCount | undefined> {
+		const known = this.countOf(sectionIdx);
+		if (known || !this.sections[sectionIdx]) return known;
+		this.urgentCounts++;
+		try {
+			const counted = await this.measureSection(sectionIdx);
+			if (counted && !this.countOf(sectionIdx)) this.looseCounts.set(this.sections[sectionIdx].id, counted);
+			return counted ?? undefined;
+		} finally {
+			this.urgentCounts--;
+		}
+	}
+
+	/** Counts what has to be known before a chapter can be shown: whether it shares a spread,
+	 *  and with which other. A chapter that has the page to itself is counted there instead. */
+	private async countAround(sectionIdx: number): Promise<void> {
+		if (this.layoutMode !== "spread") return;
+		const fits = async (i: number) => {
+			const count = await this.countSection(i);
+			return count?.spreads === 1 && count.columns === 1;
+		};
+		if (!(await fits(sectionIdx))) return;
+		for (let i = sectionIdx - 1; i >= 0 && await fits(i); i--);
+		await fits(sectionIdx + 1);
+	}
+
+	/** Counts what it takes to know where a saved place is. */
+	private async countPlace(pos: StartPosition): Promise<void> {
+		const sectionIdx = this.placedSection(pos);
+		if (sectionIdx !== null) return this.countAround(sectionIdx);
+		// Pairs decide which unit a bare unit number means, so everything before it counts.
+		for (let i = 0; i < this.sections.length && this.unitRuns().findIndex((run) => run.includes(i)) <= pos.unitIndex + 1; i++) {
+			await this.countAround(i);
+			this.assembleUnits();
+		}
+	}
+
+	private placedSection(pos: StartPosition): number | null {
+		const anchored = /^s(\d+)-/.exec(pos.anchor?.para ?? "");
+		const spine = anchored ? parseInt(anchored[1], 10) : pos.spine;
+		if (spine !== undefined) return this.sectionIndexBySpine[spine] ?? 0;
+		const first = !pos.frontMatter && this.sections[0]?.id === FRONT_SECTION_ID ? 1 : 0;
+		if (pos.unitIndex > 0 && this.layoutMode === "spread") return null;
+		return Math.max(0, Math.min(first + pos.unitIndex, this.sections.length - 1));
+	}
+
+	/** Goes to a saved page number, scaled when the chapter has another number of pages now. */
+	private async mountPlace(pos: StartPosition): Promise<void> {
+		await this.countPlace(pos);
+		this.assembleUnits();
+		const start = pos.spine === undefined ? this.legacyStart(pos)
+			: { ...pos, unitIndex: this.unitIndexBySection.get(this.sections[this.sectionIndexBySpine[pos.spine] ?? 0]?.id) ?? 0 };
+		const startUnit = Math.min(start.unitIndex, Math.max(0, this.units.length - 1));
+		await this.mountCurrentUnit(startUnit, (pages) => (start.pages ? Math.round((start.spread * pages) / start.pages) : start.spread), false);
+	}
+
+	/** Goes to a page of a chapter, whether or not it has been counted. False when the reader has gone
+	 *  somewhere else in the meantime. */
+	private async mountSection(sectionIdx: number, record = true, pageOf: (pages: number) => number = () => 0): Promise<boolean> {
+		const section = this.sections[sectionIdx];
+		if (!section) return false;
+		if (!this.countsReady) {
+			const token = ++this.renderToken;
+			await this.countAround(sectionIdx);
+			if (token !== this.renderToken || this.sections[sectionIdx] !== section) return false;
+			this.assembleUnits();
+		}
+		const unitIdx = this.unitIndexBySection.get(section.id) ?? 0;
+		await this.mountCurrentUnit(unitIdx, pageOf, record);
+		return true;
+	}
+
+	/** Counts the chapters the open left out, nearest the reader first. */
+	private async countRest(): Promise<void> {
+		const id = ++this.countingId;
+		if (this.countsReady || !this.sections.length) return;
+		const going = () => id === this.countingId && !!this.book && !!this.spreadEl?.isConnected;
+		// Counting for a size the pane is about to leave would be thrown away.
+		await this.waitForStableGeometry();
+		const bucket = this.measurementBucketKey;
+		const goOn = async () => {
+			while (going() && !this.urgentCounts) {
+				const wait = this.lastTouched + COUNT_AFTER_TOUCH_MS - performance.now();
+				if (wait <= 0) break;
+				await new Promise<void>((r) => window.setTimeout(r, Math.max(50, wait)));
+			}
+			// A frame callback alone runs before the frame is drawn, and would hold it back.
+			await new Promise<void>((r) => window.requestAnimationFrame(() => window.setTimeout(r, 0)));
+			return going() && !this.urgentCounts;
+		};
+		let stored = performance.now();
+		while (going()) {
+			if (!this.hasSize()) return;
+			if (this.getLayoutBucketKey() !== bucket) return this.queueResize();
+			const next = this.nextUncounted();
+			if (next < 0) return this.finishCounting();
+			await this.measuring;
+			if (!(await goOn())) continue;
+			await this.measureSection(next, goOn).catch((err) => {
+				console.error("[ThirdMindReader] chapter could not be counted", err);
+				this.looseCounts.set(this.sections[next]?.id ?? "", { spreads: 1, columns: 2 });
+			});
+			if (going() && performance.now() - stored > STORE_COUNTS_EVERY_MS) {
+				this.storeMeasures(bucket);
+				stored = performance.now();
+			}
+		}
+	}
+
+	private nextUncounted(): number {
+		const here = this.getCurrentSectionIndex();
+		const open = (i: number) => i >= 0 && i < this.sections.length && !this.countOf(i);
+		for (let away = 0; away < this.sections.length; away++) {
+			if (open(here + away)) return here + away;
+			if (open(here - away)) return here - away;
+		}
+		return -1;
+	}
+
+	private finishCounting(): void {
+		this.assembleUnits();
+		this.storeMeasures(this.measurementBucketKey);
+		this.buildProgressSegments();
+		this.paintTocPages();
+		this.updateProgress();
+		if (this.plugin.settings.bookPositions[this.currentFile?.path ?? ""]?.pctDue) this.schedulePositionSave();
+	}
+
+	/** Builds the units from the counts there are. The chapter on screen stays on screen. */
+	private assembleUnits(): void {
+		const place = (unitIndex: number) => this.units[unitIndex]?.sectionIds[0];
+		const current = place(this.currentUnitIndex);
+		const previous = this.previousPosition ? place(this.previousPosition.unitIndex) : undefined;
+		const counts = this.sections.map((_, i) => this.countOf(i));
+		this.countsReady = counts.length > 0 && counts.every((count) => !!count);
+		this.sectionSpreadCounts = counts.map((count) => count?.spreads ?? 1);
+		this.sectionColumnCounts = counts.map((count) => count?.columns ?? 2);
 		this.units = [];
 		this.unitIndexBySection.clear();
-		this.sectionSpreadCounts = new Array<number>(this.sections.length).fill(1);
-		this.sectionColumnCounts = new Array<number>(this.sections.length).fill(1);
-		this.sectionStartSpreads = new Array<number>(this.sections.length).fill(0);
-		this.unitStartSpreads = [];
-		this.totalSpreads = 0;
-
-		for (let i = 0; i < this.sections.length; i++) {
-			// Superseded by a newer queued pass: stop burning frames on a model
-			// that will be rebuilt immediately after. Caller handles the bail.
-			if (isStale?.()) return;
-			const measured = await this.measureSection(i);
-			this.sectionSpreadCounts[i] = measured.spreads;
-			this.sectionColumnCounts[i] = measured.columns;
-			// Yield a frame only when real measurement work happened — a cache-hit
-			// rebuild (returning to a known pane size) runs without pacing.
-			if (!measured.fromCache) await new Promise<void>((r) => window.requestAnimationFrame(() => r()));
+		this.tocOffsets.clear();
+		for (const section of this.sections) {
+			const extras = this.sectionExtras.get(`${section.id}@${this.measurementBucketKey}`);
+			for (const [href, page] of Object.entries(extras?.toc ?? {})) this.tocOffsets.set(href, page);
 		}
 
-		for (let i = 0; i < this.sections.length; i++) {
-			const a = this.sections[i];
-			const aCount = this.sectionSpreadCounts[i];
-			const aCols = this.sectionColumnCounts[i] ?? 1;
-			if (this.layoutMode === "spread" && aCount === 1 && aCols === 1 && i + 1 < this.sections.length) {
-				const b = this.sections[i + 1];
-				const bCount = this.sectionSpreadCounts[i + 1];
-				const bCols = this.sectionColumnCounts[i + 1] ?? 1;
-				if (bCount === 1 && bCols === 1) {
-					const unit: RenderUnit = {
-						id: `unit-${this.units.length}`,
-						sectionIds: [a.id, b.id],
-						sectionOffsets: [0, 0],
-						startSpine: a.startSpine,
-						endSpine: b.endSpine,
-						spreadCount: 1,
-					};
-					this.unitIndexBySection.set(a.id, this.units.length);
-					this.unitIndexBySection.set(b.id, this.units.length);
-					this.units.push(unit);
-					i++;
-					continue;
-				}
-			}
-
-			const unit: RenderUnit = {
-				id: `unit-${this.units.length}`,
+		for (const run of this.unitRuns()) {
+			const [a, b] = run.map((i) => this.sections[i]);
+			const unitIdx = this.units.length;
+			for (const section of [a, b]) if (section) this.unitIndexBySection.set(section.id, unitIdx);
+			const aCount = this.sectionSpreadCounts[run[0]];
+			this.units.push(b ? {
+				sectionIds: [a.id, b.id],
+				sectionOffsets: [0, 0],
+				startSpine: a.startSpine,
+				endSpine: b.endSpine,
+				spreadCount: 1,
+			} : {
 				sectionIds: [a.id],
 				sectionOffsets: [0],
 				startSpine: a.startSpine,
@@ -2594,12 +3343,42 @@ export class ReaderView extends ItemView {
 				spreadCount: aCount,
 				// Short section that couldn't pair with a neighbour: flag for
 				// centered single-column rendering instead of half-empty spread.
-				singlePage: aCount === 1 && aCols === 1,
-			};
-			this.unitIndexBySection.set(a.id, this.units.length);
-			this.units.push(unit);
+				singlePage: aCount === 1 && (this.sectionColumnCounts[run[0]] ?? 1) === 1,
+			});
 		}
 		this.rebuildOffsets();
+		if (current !== undefined) this.currentUnitIndex = this.unitIndexBySection.get(current) ?? 0;
+		if (this.previousPosition && previous !== undefined) {
+			this.previousPosition.unitIndex = this.unitIndexBySection.get(previous) ?? 0;
+		}
+	}
+
+	/** Positions saved before front matter became a section count units from the
+	 *  first ToC entry; map one onto the unit and spread of the same section now. */
+	private legacyStart(pos: StartPosition): StartPosition {
+		if (pos.frontMatter || this.sections[0]?.id !== FRONT_SECTION_ID) return pos;
+		const runs = this.unitRuns(1);
+		const run = runs[Math.min(pos.unitIndex, runs.length - 1)];
+		const section = run ? this.sections[run[0]] : null;
+		const unitIndex = section ? this.unitIndexBySection.get(section.id) : undefined;
+		if (!section || unitIndex === undefined) return pos;
+		return { unitIndex, spread: this.getSpreadOffsetInUnitBySectionId(this.units[unitIndex], section.id) + pos.spread };
+	}
+
+	/** Section indices per render unit, from `from` on: two one-spread, one-column
+	 *  sections share a spread in spread mode; every other section is its own unit. */
+	private unitRuns(from = 0): number[][] {
+		const fits = (i: number) => this.sectionSpreadCounts[i] === 1 && (this.sectionColumnCounts[i] ?? 1) === 1;
+		const runs: number[][] = [];
+		for (let i = from; i < this.sections.length; i++) {
+			if (this.layoutMode === "spread" && i + 1 < this.sections.length && fits(i) && fits(i + 1)) {
+				runs.push([i, i + 1]);
+				i++;
+			} else {
+				runs.push([i]);
+			}
+		}
+		return runs;
 	}
 
 	private rebuildOffsets(): void {
@@ -2643,35 +3422,93 @@ export class ReaderView extends ItemView {
 		await renderSpineRange(this.book, unit.startSpine, unit.endSpine, node);
 		this.annotateItalicBlocks(node);
 		this.offsetMap.prepareUnit(node);
+		if (this.capitalLayout !== "ornate") stripCapitals(node);
 		this.unitDomCache.set(key, node);
 		return node;
 	}
 
-	private async mountCurrentUnit(unitIdx: number, spread: number, record = true): Promise<void> {
+	/** Takes the count of a chapter from the page it is already laid out on. */
+	private countOnPage(sectionIdx: number): void {
+		const section = this.sections[sectionIdx];
+		if (!section || !this.spreadEl || !this.contentNode) return;
+		const stride = this.getPageWidth() + this.getColumnGap(this.layoutMode, this.spreadEl);
+		const spreads = this.pageFlow.pageCount(this.contentNode, stride);
+		const count = { spreads, columns: spreads > 1 ? 2 : 1 };
+		const bucket = this.getLayoutBucketKey();
+		if (bucket !== this.measurementBucketKey) this.looseCounts.set(section.id, count);
+		else {
+			this.spreadMeasureCache.set(`${section.id}@${bucket}`, count);
+			this.sectionExtras.set(`${section.id}@${bucket}`, {
+				words: countWords(this.contentNode.textContent ?? ""),
+				toc: this.tocPagesIn(section, this.contentNode, stride),
+			});
+		}
+		this.assembleUnits();
+	}
+
+	private async mountCurrentUnit(unitIdx: number, pageOf: (pages: number) => number, record = true): Promise<void> {
 		if (this.isGlossActive()) this.dismissGloss();
 		const token = ++this.renderToken;
 		this.currentUnitIndex = Math.max(0, Math.min(unitIdx, this.units.length - 1));
-		const unit = this.units[this.currentUnitIndex];
+		let unit = this.units[this.currentUnitIndex];
+		this.cutObserver?.disconnect();
+		this.cutObserver = null;
 		if (!unit || !this.contentNode) return;
 
-		const currentDom = await this.getUnitDom(this.currentUnitIndex);
+		const sectionIdx = this.sectionIndexById.get(unit.sectionIds[0]) ?? 0;
+		const uncounted = !this.countsReady && !this.countOf(sectionIdx);
+		if (uncounted) this.urgentCounts++;
+		let currentDom: HTMLElement | null;
+		try {
+			currentDom = await this.getUnitDom(this.currentUnitIndex);
+			// A picture without its size yet would leave the chapter short.
+			if (uncounted && currentDom) await this.waitForImages(currentDom, IMAGE_WAIT_CAP_MS);
+		} finally {
+			if (uncounted) this.urgentCounts--;
+		}
 		if (token !== this.renderToken || !currentDom || !this.contentNode) return;
 
 		this.contentNode.empty();
 		this.contentNode.appendChild(currentDom);
 		this.applyContentLayout(unit);
+		if (uncounted) {
+			this.countOnPage(sectionIdx);
+			unit = this.getCurrentUnit() ?? unit;
+		}
+		const spread = pageOf(unit.spreadCount);
+		if (this.verticalPages) {
+			// The observer's first report checks a stored count against the live one.
+			this.storedMeasuresUnverified = false;
+			this.watchPageCuts(currentDom);
+		}
+		if (this.storedMeasuresUnverified) void this.verifyStoredMeasures(unit, token);
 		this.preloadLinkPreviewsForUnit(currentDom);
 		this.buildTocAnchorPageMap();
 		this.currentSpread = Math.max(0, Math.min(spread, unit.spreadCount - 1));
+		if (this.verticalPages) this.pageFlow.moveTo(this.contentNode, this.pageFlow.pageStart(this.contentNode, 0, this.currentSpread), true);
 		this.goToSpread(this.currentSpread, record);
+		this.landing = { page: () => spread, record };
+		void this.settleImages(token);
 		this.renderSavedHighlights();
+		this.paintCapitals();
 		this.hideAnnotationPreview();
-		await this.mountAdjacentUnits();
 		this.updateProgress();
 		this.updateTocActive();
+		this.scheduleAdjacentMount(token);
+		this.slide?.prepare();
 	}
 
-	private async mountAdjacentUnits(): Promise<void> {
+	/** Neighbours are prepared after the page-turn slide has finished, so building
+	 *  the next chapter never competes with the turn itself. */
+	private scheduleAdjacentMount(token: number): void {
+		if (this.adjacentMountTimer !== null) window.clearTimeout(this.adjacentMountTimer);
+		this.adjacentMountTimer = window.setTimeout(() => {
+			this.adjacentMountTimer = null;
+			if (token === this.renderToken) void this.mountAdjacentUnits(token);
+		}, ADJACENT_MOUNT_DELAY_MS);
+	}
+
+	private async mountAdjacentUnits(token: number): Promise<void> {
 		if (!this.prevHost || !this.nextHost) return;
 		const prevIdx = this.currentUnitIndex - 1;
 		const nextIdx = this.currentUnitIndex + 1;
@@ -2681,6 +3518,7 @@ export class ReaderView extends ItemView {
 
 		if (prevIdx >= 0) {
 			const prevDom = await this.getUnitDom(prevIdx);
+			if (token !== this.renderToken) return;
 			if (prevDom && this.mountedUnitKeys.prev !== prevKey) {
 				this.prevHost.empty();
 				this.prevHost.appendChild(prevDom);
@@ -2693,6 +3531,7 @@ export class ReaderView extends ItemView {
 
 		if (nextIdx < this.units.length) {
 			const nextDom = await this.getUnitDom(nextIdx);
+			if (token !== this.renderToken) return;
 			if (nextDom && this.mountedUnitKeys.next !== nextKey) {
 				this.nextHost.empty();
 				this.nextHost.appendChild(nextDom);
@@ -2703,6 +3542,8 @@ export class ReaderView extends ItemView {
 			this.mountedUnitKeys.next = "";
 		}
 
+		this.paintCapitals();
+
 		const currentUnit = this.units[this.currentUnitIndex];
 		const keep = new Set(
 			[currentUnit, this.units[prevIdx], this.units[nextIdx]]
@@ -2712,9 +3553,15 @@ export class ReaderView extends ItemView {
 		for (const [key, node] of Array.from(this.unitDomCache.entries())) {
 			if (!keep.has(key)) {
 				node.remove();
+				this.offsetMap.forgetUnit(node);
 				this.unitDomCache.delete(key);
 			}
 		}
+		this.releaseOffscreenImages();
+	}
+
+	private releaseOffscreenImages(): void {
+		if (this.book) releaseImages(this.book, [...this.unitDomCache.values(), this.measurementContentEl, this.tooltipEl]);
 	}
 
 	// ─── REGION: Navigation ──────────────────────────────────────────────────
@@ -2752,6 +3599,19 @@ export class ReaderView extends ItemView {
 	}
 
 	async advance(): Promise<void> {
+		await this.turn(1, () => this.nextSpread());
+	}
+
+	async retreat(): Promise<void> {
+		await this.turn(-1, () => this.previousSpread());
+	}
+
+	private async turn(direction: 1 | -1, go: () => Promise<void>): Promise<void> {
+		if (this.slide && this.canTurn(direction)) await this.slide.run(direction, go);
+		else await go();
+	}
+
+	private async nextSpread(): Promise<void> {
 		const unit = this.getCurrentUnit();
 		if (!unit) return;
 		// While extending, keep the selection alive across the turn so the far
@@ -2763,12 +3623,14 @@ export class ReaderView extends ItemView {
 			return;
 		}
 		if (this.currentUnitIndex < this.units.length - 1) {
-			await this.mountCurrentUnit(this.currentUnitIndex + 1, 0);
+			const next = this.units[this.currentUnitIndex + 1].sectionIds[0];
+			if (!(await this.mountSection(this.sectionIndexById.get(next) ?? 0))) return;
+			this.pageSettler?.unveil();
 			this.registerReadingTurn();
 		}
 	}
 
-	async retreat(): Promise<void> {
+	private async previousSpread(): Promise<void> {
 		if (this.isGlossActive() && !this.isExtending) this.dismissGloss();
 		if (this.currentSpread > 0) {
 			this.goToSpread(this.currentSpread - 1);
@@ -2776,8 +3638,9 @@ export class ReaderView extends ItemView {
 			return;
 		}
 		if (this.currentUnitIndex > 0) {
-			const prevUnit = this.units[this.currentUnitIndex - 1];
-			await this.mountCurrentUnit(this.currentUnitIndex - 1, Math.max(0, prevUnit.spreadCount - 1));
+			const previous = this.units[this.currentUnitIndex - 1].sectionIds.slice(-1)[0];
+			if (!(await this.mountSection(this.sectionIndexById.get(previous) ?? 0, true, (pages) => pages - 1))) return;
+			this.pageSettler?.unveil();
 			this.registerReadingTurn();
 		}
 	}
@@ -2812,36 +3675,43 @@ export class ReaderView extends ItemView {
 		const clamped = Math.max(0, Math.min(n, unit.spreadCount - 1));
 		const stride = this.getNavigationStride();
 		const previousSpread = this.currentSpread;
-		this.currentSpread = clamped;
 		// Far jumps snap instead of sliding. Animating thousands of px in
 		// 250ms reads as a blur at best — and on translucent themes the
 		// compositor leaves every intermediate frame as a trail over the
 		// transparent backdrop (the conversation-jump "smear"). Only
 		// adjacent page turns keep the transition.
-		const targetX = clamped * stride;
-		const liveTransform = getComputedStyle(this.contentNode).transform;
-		const liveX = liveTransform === "none" ? 0 : -new DOMMatrixReadOnly(liveTransform).m41;
-		const snaps = Math.abs(liveX - targetX) > stride * 1.5;
+		const target = this.pageFlow.pageStart(this.contentNode, stride, clamped);
+		const far = this.pageFlow.pageSize(this.contentNode, stride) * 1.5;
+		const snaps = this.stacked || (this.verticalPages && !record) || Math.abs(this.pageFlow.position(this.contentNode) - target) > far;
 		const turned = !snaps && clamped !== previousSpread;
 		if (snaps) {
 			this.contentNode.addClass("tmr-no-transition");
-			this.contentNode.style.transform = `translateX(-${targetX}px)`;
+			this.pageFlow.moveTo(this.contentNode, target, true);
 			void this.contentNode.offsetWidth; // commit without transition
 			this.contentNode.removeClass("tmr-no-transition");
 		} else {
-			this.contentNode.style.transform = `translateX(-${targetX}px)`;
+			this.pageFlow.moveTo(this.contentNode, target, false);
 		}
+		this.recordSpread(clamped, turned, record);
+	}
+
+	private recordSpread(spread: number, turned: boolean, record = true): void {
+		this.currentSpread = spread;
+		this.landing = null;
 		const sectionIdx = this.getCurrentSectionIndex();
 		this.spineIndex = this.sections[sectionIdx]?.startSpine ?? 0;
 		this.posAnchor = {
 			sectionIdx,
-			offset: clamped - this.getSpreadOffsetWithinUnit(sectionIdx),
+			offset: spread - this.getSpreadOffsetWithinUnit(sectionIdx),
 			count: Math.max(1, this.sectionSpreadCounts[sectionIdx] ?? 1),
 		};
 		this.updateProgress();
 		this.updateTocActive();
 		this.updateAdjacentMute(turned);
-		if (record) this.schedulePositionSave();
+		if (record) {
+			this.restoredAnchor = null;
+			this.schedulePositionSave();
+		}
 	}
 
 	/** Muted neighbouring pages: the unit's text before the current spread's first
@@ -2850,16 +3720,12 @@ export class ReaderView extends ItemView {
 		const leaving = animate ? this.pageRange : null;
 		this.clearAdjacentMute();
 		const content = this.contentNode;
-		const stride = this.getNavigationStride();
-		if (!content || stride <= 0 || Platform.isMobile || this.plugin.settings.readerAdjacentPages !== "muted") return;
-		const contentLeft = content.getBoundingClientRect().left;
-		const spreadOf = (rect: DOMRect | undefined) => (rect ? Math.floor((rect.left - contentLeft) / stride) : -1);
+		if (!content || this.stacked || Platform.isMobile || this.plugin.settings.readerAdjacentPages !== "muted") return;
+		const pageOf = this.readPages();
+		if (!pageOf) return;
+		const spreadOf = (rect: DOMRect | undefined) => (rect ? pageOf(rect) : -1);
 
-		const nodes: Text[] = [];
-		const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
-		for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-			if (/\S/.test(n.nodeValue ?? "")) nodes.push(n as Text);
-		}
+		const nodes = this.muteTextNodes(content);
 		const probe = document.createRange();
 		const lastSpread = (node: Text) => {
 			probe.selectNodeContents(node);
@@ -2893,14 +3759,20 @@ export class ReaderView extends ItemView {
 
 		const start = firstCharOn(this.currentSpread);
 		const end = firstCharOn(this.currentSpread + 1);
+		// Only the spreads either side can be on screen, so the muted ranges stop
+		// there instead of covering the whole chapter.
+		const beforeFrom = this.currentSpread > 0 ? firstCharOn(this.currentSpread - 1) : null;
+		const afterTo = end ? firstCharOn(this.currentSpread + 2) : null;
 		const before = document.createRange();
 		before.selectNodeContents(content);
+		if (beforeFrom) before.setStart(beforeFrom[0], beforeFrom[1]);
 		if (start) before.setEnd(start[0], start[1]);
 		this.adjacentRanges.push(before);
 		if (end) {
 			const after = document.createRange();
 			after.selectNodeContents(content);
 			after.setStart(end[0], end[1]);
+			if (afterTo) after.setEnd(afterTo[0], afterTo[1]);
 			this.adjacentRanges.push(after);
 		}
 		if (!adjacentHighlight) {
@@ -2918,6 +3790,20 @@ export class ReaderView extends ItemView {
 		if (end) page.setEnd(end[0], end[1]);
 		this.pageRange = page;
 		if (animate) this.runAdjacentFade(leaving && content.contains(leaving.commonAncestorContainer) ? leaving : null, page);
+	}
+
+	/** The chapter's non-blank text nodes, walked once per mounted unit. */
+	private muteTextNodes(content: HTMLElement): Text[] {
+		const unitRoot = content.firstElementChild;
+		const cached = unitRoot ? this.muteTextCache.get(unitRoot) : undefined;
+		if (cached && cached.every((n) => n.isConnected)) return cached;
+		const nodes: Text[] = [];
+		const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
+		for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+			if (/\S/.test(n.nodeValue ?? "")) nodes.push(n as Text);
+		}
+		if (unitRoot) this.muteTextCache.set(unitRoot, nodes);
+		return nodes;
 	}
 
 	/** The arriving page lights up in 60% of the slide, with a fast attack; the leaving
@@ -3036,11 +3922,16 @@ export class ReaderView extends ItemView {
 		this.contentEl.addClass("tmr-kbd-frozen");
 	}
 
+	onSheetKeyboard(up: boolean): void {
+		if (up) this.freezeSpreadHeight();
+		else this.queueResize();
+	}
+
 	private softKeyboardUp(): boolean {
 		if (!Platform.isMobile) return false;
 		const flagged = (Platform as unknown as { mobileSoftKeyboardVisible?: boolean })
 			.mobileSoftKeyboardVisible;
-		return flagged === true || isTextInputFocused();
+		return flagged === true || sheetKeyboardUp() || isTextInputFocused();
 	}
 
 	/** Debounced ResizeObserver entry point. Coalesces: only the newest queued
@@ -3104,6 +3995,7 @@ export class ReaderView extends ItemView {
 		if (!this.spreadEl || this.spreadEl.clientWidth <= 0 || this.spreadEl.clientHeight <= 0) {
 			return;
 		}
+		this.layoutMobileProgress();
 		this.layoutMode = this.resolveLayoutMode();
 		this.syncSpreadLayoutMode(this.spreadEl);
 
@@ -3129,65 +4021,68 @@ export class ReaderView extends ItemView {
 			// a real risk. Repainting unconditionally costs one
 			// pass over the saved list and removes the doubt.
 			this.renderSavedHighlights();
+			// The pane went to another size and came back, so these belong to neither.
+			if (this.looseCounts.size) {
+				this.looseCounts.clear();
+				this.countsReady = false;
+			}
+			void this.countRest();
 			return;
 		}
 
 		// Remember exactly where we are in the bucket we're leaving, so a
 		// round-trip back restores this spot instead of re-deriving it.
 		if (this.measurementBucketKey) {
-			this.lastPositionByBucket.set(this.measurementBucketKey, {
-				unitIndex: this.currentUnitIndex,
-				spread: this.currentSpread,
-			});
+			this.lastPositionByBucket.set(this.measurementBucketKey, { sectionIdx: oldSectionIdx, offset: oldSectionSpreadOffset });
 		}
 
 		// Caches are NOT cleared here: measurement entries are keyed by geometry
 		// bucket and unit DOM is geometry-independent, so both stay valid across
 		// resizes. Returning to a previously-seen pane size is all cache hits.
-		await this.buildRenderUnits(isStale);
+		this.countingId++;
+		this.measurementBucketKey = bucket;
+		this.looseCounts.clear();
+		await this.countAround(oldSectionIdx);
 		if (isStale?.()) {
-			// Superseded mid-build: the model is part-built for a bucket we never
-			// committed. Blank the key so the successor pass can't short-circuit
-			// against it, and let that pass rebuild + remount cleanly.
+			// Blank the key so the successor pass can't short-circuit against a
+			// size that was never laid out.
 			this.measurementBucketKey = "";
 			return;
 		}
-		this.measurementBucketKey = bucket;
+		this.assembleUnits();
+		if (this.countsReady) this.storeMeasures(bucket);
+		if (this.countsReady) this.buildProgressSegments();
+		await this.returnToPlace(bucket, oldSectionIdx, oldSectionSpreadOffset, oldSectionCount);
+		void this.countRest();
+	}
+
+	private async returnToPlace(bucket: string, oldSectionIdx: number, oldSectionSpreadOffset: number, oldSectionCount: number): Promise<void> {
+		if (this.restoredAnchor && await this.mountAtAnchor(this.restoredAnchor)) return;
+		const unplaced = this.unplaced;
+		this.unplaced = null;
+		if (unplaced) return this.mountPlace(unplaced);
 
 		const section = this.sections[oldSectionIdx];
 		if (!section) {
 			// Can't resolve the section — clamp to the nearest valid unit
 			// instead of teleporting to the cover.
-			await this.mountCurrentUnit(Math.min(this.currentUnitIndex, this.units.length - 1), 0, false);
+			await this.mountCurrentUnit(Math.min(this.currentUnitIndex, this.units.length - 1), () => 0, false);
 			return;
 		}
 
-		const targetUnitIdx = this.unitIndexBySection.get(section.id) ?? 0;
-		const targetOffset = this.getSpreadOffsetInUnitBySectionId(this.units[targetUnitIdx], section.id);
-		const sectionCount = this.sectionSpreadCounts[oldSectionIdx] ?? 1;
-		// Scale the in-section offset by the count ratio so a mode flip lands on
-		// the equivalent position: spread→single hits the LEFT page of the old
-		// spread (s → 2s), single→spread the spread containing the old page
-		// (p → ⌊p/2⌋). Same-mode rebuilds scale 1:1 and behave as before.
-		const scaledOffset = Math.floor((oldSectionSpreadOffset * sectionCount) / oldSectionCount);
-		const targetSpread = targetOffset + Math.max(0, Math.min(scaledOffset, sectionCount - 1));
-
-		// Round-trip restore: units are deterministic per bucket (measurements
-		// come from the bucket-keyed cache), so a memo from the last visit to
-		// this bucket is exact. Trust it only when the scaled estimate lands on
-		// or one spread below it — that window is precisely the floor()'s drift,
-		// so real navigation while away (≥1 spread the other way) wins instead.
 		const memo = this.lastPositionByBucket.get(bucket);
-		if (memo && memo.unitIndex < this.units.length) {
-			const memoGlobal = (this.unitStartSpreads[memo.unitIndex] ?? 0) + memo.spread;
-			const targetGlobal = (this.unitStartSpreads[targetUnitIdx] ?? 0) + targetSpread;
-			const drift = memoGlobal - targetGlobal;
-			if (drift >= 0 && drift <= 1) {
-				await this.mountCurrentUnit(memo.unitIndex, memo.spread, false);
-				return;
-			}
-		}
-		await this.mountCurrentUnit(targetUnitIdx, targetSpread, false);
+		await this.mountSection(oldSectionIdx, false, (pages) => {
+			// Scale the in-section offset by the count ratio so a mode flip lands on
+			// the equivalent position: spread→single hits the LEFT page of the old
+			// spread (s → 2s), single→spread the spread containing the old page
+			// (p → ⌊p/2⌋). Same-mode rebuilds scale 1:1 and behave as before.
+			const scaled = Math.max(0, Math.min(Math.floor((oldSectionSpreadOffset * pages) / oldSectionCount), pages - 1));
+			// Round-trip restore: trust the page this bucket was left on only when the
+			// scaled estimate lands on or one spread below it — that window is precisely
+			// the floor()'s drift, so real navigation while away (≥1 spread the other way)
+			// wins instead.
+			return memo?.sectionIdx === oldSectionIdx && memo.offset === scaled + 1 ? memo.offset : scaled;
+		});
 	}
 
 	private getSpreadOffsetInUnitBySectionId(unit: RenderUnit | undefined, sectionId: string): number {
@@ -3207,24 +4102,60 @@ export class ReaderView extends ItemView {
 		}
 	}
 
-	private scrollToTarget(target: Element): void {
-		this.scrollToX(target.getBoundingClientRect().left);
+	/** Turns to a passage in the chapter just mounted. Images still loading above it
+	 *  would push it onto a later page, so its place is read once they are in. */
+	private async land(rectOf: () => DOMRect | undefined, record = true): Promise<boolean> {
+		const token = this.renderToken;
+		const mounted = this.landing;
+		if (this.contentNode) await this.waitForImages(this.contentNode, IMAGE_WAIT_CAP_MS);
+		if (token !== this.renderToken || (mounted && !this.landing)) return true;
+		this.recutPages();
+		this.landing = {
+			page: () => {
+				const rect = rectOf();
+				return rect ? this.readPages()?.(rect) ?? -1 : -1;
+			},
+			record,
+		};
+		return this.reland();
 	}
 
-	/** Bring the spread containing viewport-x `left` into view.
+	private reland(): boolean {
+		const landing = this.landing;
+		const page = landing?.page() ?? -1;
+		if (!landing || page < 0) return false;
+		if (page !== this.currentSpread || this.verticalPages) this.goToSpread(page, landing.record);
+		this.landing = landing;
+		return true;
+	}
+
+	/** Slow images can outlast the wait in `land`, and they move whatever was drawn over the text. */
+	private async settleImages(token: number): Promise<void> {
+		const content = this.contentNode;
+		if (!content || Array.from(content.querySelectorAll("img")).every((img) => img.complete)) return;
+		await this.waitForImages(content);
+		if (token !== this.renderToken || !this.contentNode) return;
+		this.recutPages();
+		if (!this.holdsSelection()) this.reland();
+		if (this.verticalPages) return;
+		this.buildTocAnchorPageMap();
+		this.renderSavedHighlights();
+	}
+
+	private scrollToTarget(target: Element): void {
+		this.showPageOf(target.getBoundingClientRect());
+	}
+
+	/** Bring the spread that `rect` sits on into view.
 	 *
 	 *  Split out from `scrollToTarget` because an *element's* rect is the wrong
 	 *  input for anything smaller than the element: `getBoundingClientRect`
 	 *  returns the union of a fragmented paragraph's pieces, so its `left` is
 	 *  always the page the paragraph starts on. Callers that know a finer
 	 *  position — a highlight's own line boxes — pass that instead. */
-	private scrollToX(left: number): void {
-		if (!this.contentNode) return;
-		const pageWidth = this.getPageWidth();
-		if (pageWidth <= 0) return;
-		const contentRect = this.contentNode.getBoundingClientRect();
-		const offsetX = left - contentRect.left;
-		const spread = Math.floor(offsetX / this.getNavigationStride());
+	private showPageOf(rect: DOMRect): void {
+		if (this.getPageWidth() <= 0) return;
+		const spread = this.readPages()?.(rect) ?? -1;
 		const unit = this.getCurrentUnit();
 		if (unit && spread >= 0 && spread < unit.spreadCount) this.goToSpread(spread);
 	}
@@ -3307,6 +4238,7 @@ export class ReaderView extends ItemView {
 		candidateWidth = this.getLayoutCandidateWidth(),
 		previous: LayoutMode = this.layoutMode,
 	): LayoutMode {
+		if (this.verticalPages) return "single";
 		// Decide on the *physical* pane width. `clientWidth` is reported in CSS
 		// pixels that shrink as UI zoom (Cmd +/-) rises, but the breakpoint is
 		// anchored to the fixed `--tmr-line-width`; comparing the two frames let
@@ -3341,6 +4273,7 @@ export class ReaderView extends ItemView {
 	private syncSpreadLayoutMode(spread: HTMLElement | null, mode: LayoutMode = this.layoutMode): void {
 		if (!spread) return;
 		spread.toggleClass("tmr-layout-single", mode === "single");
+		spread.toggleClass("tmr-vertical", this.verticalPages);
 		// Mirrored onto the root so the footer's `--tmr-side-pad` tracks the
 		// spread's — the progress bar spans the reading column, not the pane.
 		this.contentEl.toggleClass("tmr-layout-single", mode === "single");
@@ -3348,6 +4281,12 @@ export class ReaderView extends ItemView {
 
 	private getColumnGap(mode: LayoutMode = this.layoutMode, spread: HTMLElement | null = this.spreadEl): number {
 		return mode === "single" ? this.getSinglePageGap(spread) : ReaderView.GAP;
+	}
+
+	/** Null while nothing is mounted or the pane has no size. */
+	private readPages(): PageOf | null {
+		const stride = this.getNavigationStride();
+		return this.contentNode && stride > 0 ? this.pageFlow.pageOf(this.contentNode, stride) : null;
 	}
 
 	private getNavigationStride(): number {
@@ -3535,15 +4474,11 @@ export class ReaderView extends ItemView {
 	private async navigateToHref(href: string): Promise<void> {
 		if (!this.book) return;
 		this.savePosition();
-		const [rawPath, fragment] = href.split("#", 2);
-		const currentItem = this.book.spine[this.spineIndex];
-		const currentDir = currentItem?.href.includes("/")
-			? currentItem.href.substring(0, currentItem.href.lastIndexOf("/") + 1)
-			: "";
-		const resolved = rawPath ? resolveRelativePath(currentDir + rawPath) : currentItem?.href ?? "";
-		const targetSpine = this.book.spine.findIndex((s) => s.href === resolved);
+		const target = resolveEpubHref(this.book.spine[this.spineIndex]?.href ?? "", href);
+		if (!target) return;
+		const targetSpine = this.book.spine.findIndex((s) => s.href === target.path);
 		if (targetSpine < 0) return;
-		await this.jumpToSpine(targetSpine, fragment ?? null);
+		await this.jumpToSpine(targetSpine, target.fragment);
 	}
 
 	private async navigateToTocHref(href: string): Promise<void> {
@@ -3559,8 +4494,7 @@ export class ReaderView extends ItemView {
 		if (!(await this.mountSpine(targetSpine))) return;
 		if (fragment) {
 			const namespacedId = `s${targetSpine}-${fragment}`;
-			const target = this.findTarget(namespacedId);
-			if (target) this.scrollToTarget(target);
+			await this.land(() => this.findTarget(namespacedId)?.getBoundingClientRect());
 		}
 	}
 
@@ -3568,9 +4502,7 @@ export class ReaderView extends ItemView {
 	private async mountSpine(spine: number, record = true): Promise<boolean> {
 		const section = this.sections[this.sectionIndexBySpine[spine] ?? 0];
 		if (!section) return false;
-		const unitIdx = this.unitIndexBySection.get(section.id) ?? 0;
-		await this.mountCurrentUnit(unitIdx, this.getSpreadOffsetInUnitBySectionId(this.units[unitIdx], section.id), record);
-		return true;
+		return this.mountSection(this.sectionIndexBySpine[spine] ?? 0, record);
 	}
 
 	private updateTocActive(): void {
@@ -3621,10 +4553,9 @@ export class ReaderView extends ItemView {
 
 	private buildTocAnchorPageMap(): void {
 		this.tocAnchorPageMap = [];
-		if (!this.book || !this.contentNode) return;
-		const stride = this.getNavigationStride();
-		if (stride <= 0) return;
-		const contentRect = this.contentNode.getBoundingClientRect();
+		if (!this.book) return;
+		const pageOf = this.readPages();
+		if (!pageOf) return;
 		const entries: Array<{ spreadOffset: number; href: string }> = [];
 		const walk = (items: EpubTocItem[]): void => {
 			for (const item of items) {
@@ -3638,8 +4569,7 @@ export class ReaderView extends ItemView {
 					if (spineIdx !== -1) {
 						const target = this.findTarget(`s${spineIdx}-${hash}`);
 						if (target) {
-							const rect = target.getBoundingClientRect();
-							const spreadOffset = Math.max(0, Math.floor((rect.left - contentRect.left) / stride));
+							const spreadOffset = Math.max(0, pageOf(target.getBoundingClientRect()));
 							entries.push({ spreadOffset, href: item.href });
 						}
 					}
@@ -3650,6 +4580,59 @@ export class ReaderView extends ItemView {
 		walk(this.book.toc);
 		entries.sort((a, b) => a.spreadOffset - b.spreadOffset);
 		this.tocAnchorPageMap = entries;
+		this.placePrintMarks(pageOf);
+		this.paintTocPages();
+	}
+
+	private placePrintMarks(pageOf: PageOf): void {
+		this.printMarks = [];
+		const pages = this.printPages;
+		if (!pages || !this.contentNode) return;
+		for (const file of Array.from(this.contentNode.querySelectorAll<HTMLElement>(".tmr-spine-item"))) {
+			const spine = Number(file.dataset.spineIndex);
+			const fileScreen = pageOf(file.getClientRects()[0] ?? file.getBoundingClientRect());
+			(pages.bySpine[spine] ?? []).forEach(([id, label], i) => {
+				const el = !id ? file : file.querySelector(`#${CSS.escape(`s${spine}-${id}`)}, [name="${CSS.escape(id)}"]`);
+				// A hidden marker has no box of its own, so its container stands in.
+				const rect = el?.getClientRects()[0] ?? el?.parentElement?.getClientRects()[0];
+				if (!rect) return;
+				const screen = Math.max(0, pageOf(rect));
+				this.printMarks.push({ label, screen, opensFile: i === 0 && screen === fileScreen });
+			});
+		}
+	}
+
+	/** Place in the printed copy when the book records its pages, and the count of
+	 *  screens when it doesn't. Null until those are counted. */
+	private currentBookPage(globalSpread: number): { at: string; of: string } | null {
+		const pages = this.printPages;
+		if (!pages) return this.countsReady ? { at: String(globalSpread + 1), of: String(Math.max(1, this.totalSpreads)) } : null;
+		const at = pageAtTop(this.printMarks, this.currentSpread) ?? lastLabelBefore(pages, this.getCurrentUnit()?.startSpine ?? 0);
+		return { at: at ?? "", of: String(pages.last ?? "") };
+	}
+
+	private bookPageText(form: "short" | "margin" | "full"): string {
+		if (!this.bookPage) return "";
+		const { at, of } = this.bookPage;
+		if (!at) return `Before page ${this.printPages?.first ?? "1"}`;
+		if (form === "short") return at;
+		const place = of ? `${at} of ${of}` : at;
+		return form === "margin" ? place : `Page ${place}`;
+	}
+
+	private paintTocPages(): void {
+		if (!this.tocListEl || !this.book) return;
+		for (const entry of this.tocAnchorPageMap) this.tocOffsets.set(entry.href, entry.spreadOffset);
+		const spines = new Map(this.book.spine.map((item, i) => [item.href, i]));
+		paintTocPages(this.tocListEl, (href) => {
+			const spine = spines.get(href.split("#", 1)[0]);
+			const section = spine === undefined ? undefined : this.sections[this.sectionIndexBySpine[spine]];
+			const unit = section && this.unitIndexBySection.get(section.id);
+			if (unit === undefined) return null;
+			if (this.printPages) return this.printPages.toc[href] ?? null;
+			if (!this.countsReady) return null;
+			return String((this.unitStartSpreads[unit] ?? 0) + (this.tocOffsets.get(href) ?? 0) + 1);
+		});
 	}
 
 	private annotateItalicBlocks(container: HTMLElement): void {
@@ -3732,19 +4715,51 @@ export class ReaderView extends ItemView {
 		const sel = window.getSelection();
 		// A click while extending sets the far endpoint of the anchored range.
 		if (this.isExtending) {
-			if (sel && !releasedOutside) this.finishExtend(sel);
+			if (!sel || releasedOutside || sel.rangeCount === 0) return;
+			const end = sel.getRangeAt(0);
+			// A tap that turns the page also clears the selection, or leaves it as it was.
+			const untouched = end.endContainer === this.extendAnchor?.endNode && end.endOffset === this.extendAnchor.endOffset;
+			if (Platform.isMobile && (sel.isCollapsed || untouched)) return;
+			this.finishExtend(sel, end);
 			return;
 		}
+		if (!Platform.isMobile && sel) this.takeInCapital(sel);
 		if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
 		const range = sel.getRangeAt(0);
 		if (!this.spreadEl || !this.spreadEl.contains(range.startContainer)) return;
 		// Released off the page, the browser may snap the far end to a page that isn't showing.
 		if (releasedOutside && !this.rangeOnVisiblePage(range)) return;
-		this.finalizeSelection(sel, range.getBoundingClientRect());
+		this.finalizeSelection(sel, range.getBoundingClientRect(), Platform.isMobile ? this.trimmedToPage(range) : null);
+	}
+
+	private trimmedToPage(range: Range): Range | null {
+		const content = this.contentNode;
+		const pageOf = this.readPages();
+		if (!content || !pageOf) return null;
+		if (this.verticalPages) return trimToPage(range, content, sideOnScreen(content), this.pageSettler?.moved ?? { start: true, end: true });
+		return trimToPage(range, content, (rect) => Math.sign(pageOf(rect) - this.currentSpread) as -1 | 0 | 1, { start: true, end: true });
+	}
+
+	/** Widens a mouse selection that stopped just short of a capital it was drawn over. */
+	private takeInCapital(sel: Selection): void {
+		const [from, to] = this.dragPoints;
+		if (!this.contentNode || !from || !to || sel.rangeCount === 0) return;
+		if (sel.isCollapsed) {
+			const crossed = capitalCrossed(this.contentNode, from, to);
+			if (crossed) sel.setBaseAndExtent(crossed, 0, crossed, crossed.length);
+			return;
+		}
+		const range = sel.getRangeAt(0);
+		const letter = capitalLeftOut(range, this.dragPoints);
+		if (!letter) return;
+		const backward = sel.focusNode === range.startContainer && sel.focusOffset === range.startOffset;
+		if (backward) sel.setBaseAndExtent(range.endContainer, range.endOffset, letter, 0);
+		else sel.setBaseAndExtent(letter, 0, range.endContainer, range.endOffset);
 	}
 
 	private rangeOnVisiblePage(range: Range): boolean {
 		if (!this.spreadEl) return false;
+		if (this.verticalPages) return true;
 		const view = this.spreadEl.getBoundingClientRect();
 		const cs = getComputedStyle(this.spreadEl);
 		const left = view.left + (parseFloat(cs.paddingLeft) || 0);
@@ -3756,19 +4771,25 @@ export class ReaderView extends ItemView {
 	 *  overlay, and raise the GlossBar at `anchorRect`. Shared by the ordinary
 	 *  selection path (mouseup / settled `selectionchange`) and the anchored
 	 *  cross-page extend. `anchorRect` is ignored when the bar docks. */
-	private finalizeSelection(sel: Selection, anchorRect: DOMRect): void {
-		const cursorRange = this.offsetMap.selectionToCursors(sel);
+	private finalizeSelection(sel: Selection, anchorRect: DOMRect, trimmed: Range | null = null): void {
+		// On touch the handles own the native selection, so only the stored range is trimmed or widened.
+		const whole = sel.getRangeAt(0);
+		const range = (trimmed ?? whole).cloneRange();
+		const text = trimmed ? keptText(sel.toString(), whole, trimmed) : sel.toString();
+		const letter = Platform.isMobile ? capitalLeftOut(range, []) : null;
+		if (letter) range.setStart(letter, 0);
+		const cursorRange = this.offsetMap.selectionToCursors(sel, range);
 		if (!cursorRange) return;
 		this.clearHighlightOverlay();
 		this.activeHighlight = cursorRange;
-		this.activeSelectionText = sel.toString();
+		this.activeSelectionText = (letter?.data ?? "") + text;
 		this.activeSelectionRect = anchorRect;
 		this.renderHighlightOverlay(cursorRange);
 		this.glossSurface.hideInput();
 		// The bar still wins at the page end — extend is the only cross-boundary path.
 		const canExtend = this.selectionReachesSpreadEnd(sel);
 		if (quickHighlightOn(this.plugin.settings) && !canExtend) {
-			this.glossSurface.openInput("emphasise", anchorRect, true);
+			this.glossSurface.openQuickHighlight(anchorRect);
 			return;
 		}
 		this.glossSurface.showBar(anchorRect, canExtend);
@@ -3781,7 +4802,8 @@ export class ReaderView extends ItemView {
 	 *  count-agnostic: it asks whether the following text is off the visible
 	 *  viewport, which holds for both single- and two-page layouts. */
 	private selectionReachesSpreadEnd(sel: Selection): boolean {
-		if (!this.spreadEl || !this.contentNode || sel.rangeCount === 0) return false;
+		// Dragging the selection scrolls vertical pages on, so there is nothing to offer.
+		if (this.verticalPages || !this.spreadEl || !this.contentNode || sel.rangeCount === 0) return false;
 		const next = this.rectAfterSelectionEnd(sel.getRangeAt(0));
 		// No following text in this unit → nothing to extend into.
 		if (!next) return false;
@@ -3806,13 +4828,12 @@ export class ReaderView extends ItemView {
 		return next.left >= rightEdge + margin || next.top >= bottomEdge;
 	}
 
-	/** Bounding rect of the position immediately after a range's end: the next
-	 *  character in the same text node, else the first character of the next
-	 *  non-empty text node in document order within the content. Null at the end
-	 *  of the unit's content. */
+	/** Where the next word after a range's end sits. The rest of the word it ends in,
+	 *  and any punctuation, count as reached. Null at the end of the unit's content. */
 	private rectAfterSelectionEnd(range: Range): DOMRect | null {
 		const node = range.endContainer;
-		const offset = range.endOffset;
+		const rest = node.nodeType === Node.TEXT_NODE ? /^\S{0,30}\s*/.exec((node.textContent ?? "").slice(range.endOffset)) : null;
+		const offset = range.endOffset + (rest?.[0].length ?? 0);
 		const probe = document.createRange();
 		if (node.nodeType === Node.TEXT_NODE && offset < (node.textContent?.length ?? 0)) {
 			probe.setStart(node, offset);
@@ -3854,9 +4875,13 @@ export class ReaderView extends ItemView {
 		if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
 		const range = sel.getRangeAt(0);
 		if (!this.spreadEl?.contains(range.startContainer)) return;
-		this.extendAnchor = { node: range.startContainer, offset: range.startOffset };
+		this.extendAnchor = {
+			node: range.startContainer, offset: range.startOffset,
+			endNode: range.endContainer, endOffset: range.endOffset,
+		};
 		this.isExtending = true;
 		this.glossSurface.hideBar();
+		this.pageSettler?.refresh();
 		this.showExtendHint();
 	}
 
@@ -3864,14 +4889,13 @@ export class ReaderView extends ItemView {
 	 *  clicked point (ordered into document order), then run the standard
 	 *  finalize pipeline. Aborts cleanly if either boundary has left the DOM
 	 *  (e.g. the reader crossed a unit boundary or relayed out mid-gesture). */
-	private finishExtend(sel: Selection): void {
+	private finishExtend(sel: Selection, endRange: Range): void {
 		const anchor = this.extendAnchor;
 		this.isExtending = false;
 		this.extendAnchor = null;
 		this.hideExtendHint();
-		if (!anchor || sel.rangeCount === 0) return;
+		if (!anchor) return;
 
-		const endRange = sel.getRangeAt(0);
 		const endNode = endRange.endContainer;
 		const endOffset = endRange.endOffset;
 		const sp = this.spreadEl;
@@ -3908,19 +4932,43 @@ export class ReaderView extends ItemView {
 		this.finalizeSelection(sel, rect);
 	}
 
+	/** Touch: the edge strips still turn the page, and a tap anywhere else on the text
+	 *  ends the highlight at the word under it. */
+	private extendTap(e: MouseEvent): void {
+		if ((e.target as Element | null)?.closest("button, input, textarea, .tmr-footer, .tmr-toc, .tmr-highlights-panel")) return;
+		const zone = this.tapZoneEdges();
+		if (e.clientX <= zone.left) {
+			void this.retreat();
+			return;
+		}
+		if (e.clientX >= zone.right) {
+			void this.advance();
+			return;
+		}
+		const sel = window.getSelection();
+		const end = document.caretRangeFromPoint(e.clientX, e.clientY);
+		if (!sel || !end || !this.contentNode?.contains(end.endContainer)) return;
+		if (end.endContainer.instanceOf(Text)) {
+			const rest = /^[\p{L}\p{N}\p{M}'’-]*/u.exec(end.endContainer.data.slice(end.endOffset))?.[0] ?? "";
+			end.setEnd(end.endContainer, end.endOffset + rest.length);
+		}
+		this.finishExtend(sel, end);
+	}
+
 	private ensureExtendHint(): HTMLElement {
 		if (this.extendHintEl) return this.extendHintEl;
-		const el = document.body.createDiv({
-			cls: "tmr-extend-hint tmr-hidden",
-			text: "Turn the page, then click where the highlight should end · Esc to cancel",
-		});
+		const el = document.body.createDiv({ cls: "tmr-extend-hint tmr-hidden" });
 		applyGlossTheme(el, this.plugin.settings);
 		this.extendHintEl = el;
 		return el;
 	}
 
 	private showExtendHint(): void {
-		this.ensureExtendHint().removeClass("tmr-hidden");
+		const el = this.ensureExtendHint();
+		el.setText(!Platform.isMobile
+			? "Turn the page, then click where the highlight should end · Esc to cancel"
+			: "Tap the side to turn the page, then tap where the highlight should end");
+		el.removeClass("tmr-hidden");
 	}
 
 	private hideExtendHint(): void {
@@ -3954,7 +5002,7 @@ export class ReaderView extends ItemView {
 		// the user lands in the chat surface without manual navigation, then the
 		// initial AI call is fired into the now-open chat's live log so the first
 		// turn streams token-by-token like every follow-up.
-		if (GLOSS_AI_MODES.has(mode)) {
+		if (isAiMode(mode)) {
 			if (!this.pane.isOpen) this.pane.toggle();
 			this.pane.setTab("conversations");
 			const idx = this.savedHighlights.length - 1;
@@ -3983,7 +5031,7 @@ export class ReaderView extends ItemView {
 		// Synthesise the in-memory record so the freshly saved highlight is
 		// renderable without a re-parse. AI-bearing modes get a `pending`
 		// state because `buildCallout` writes the pending marker for them.
-		const isAiMode = GLOSS_AI_MODES.has(modeId);
+		const aiMode = isAiMode(modeId);
 		this.savedHighlights.push({
 			mode: modeId,
 			paraIdHint: highlight.paraId,
@@ -3995,11 +5043,11 @@ export class ReaderView extends ItemView {
 			userText,
 			quote,
 			turns: [],
-			aiState: isAiMode ? "pending" : "complete",
+			aiState: aiMode ? "pending" : "complete",
 		});
 		this.renderSavedHighlights();
-		if (isAiMode) void this.pane.syncAiPendingFlag();
-		new Notice(`${modeId[0].toUpperCase()}${modeId.slice(1)} saved`);
+		if (aiMode) void this.pane.syncAiPendingFlag();
+		new Notice(`${annotationMode(this.plugin.settings, modeId).label} saved`);
 		// The initial AI call for AI-bearing modes is fired by `onGlossSubmit`
 		// once the Conversations card is open, so the first turn streams into the
 		// live log just like every follow-up turn.
@@ -4038,13 +5086,11 @@ export class ReaderView extends ItemView {
 	 *  nothing. Keeping the last paragraph at or before the current spread lands
 	 *  on the one the page's first line actually belongs to either way. */
 	private firstParaIdOnSpread(): string | null {
-		if (!this.contentNode) return null;
-		const stride = this.getNavigationStride();
-		if (stride <= 0) return null;
-		const contentLeft = this.contentNode.getBoundingClientRect().left;
+		const pageOf = this.readPages();
+		if (!this.contentNode || !pageOf) return null;
 		let fallback: string | null = null;
 		for (const el of Array.from(this.contentNode.querySelectorAll<HTMLElement>("[data-para-id]"))) {
-			const spread = Math.floor((el.getBoundingClientRect().left - contentLeft) / stride);
+			const spread = pageOf(el.getBoundingClientRect());
 			// Document order means offsets only increase — nothing later can match.
 			if (spread > this.currentSpread) break;
 			if (spread === this.currentSpread) return el.dataset.paraId ?? null;
@@ -4077,9 +5123,7 @@ export class ReaderView extends ItemView {
 	 *  zero-width space at a line end. */
 	private spreadOfChar(paraId: string, char: number, end: number): number | null {
 		const rect = this.rectsForCharRange(paraId, char, end)[0];
-		const stride = this.getNavigationStride();
-		if (!rect || !this.contentNode || stride <= 0) return null;
-		return Math.floor((rect.left - this.contentNode.getBoundingClientRect().left) / stride);
+		return rect ? this.readPages()?.(rect) ?? null : null;
 	}
 
 	/** False when the paragraph can't be found, leaving the caller to fall back
@@ -4091,10 +5135,7 @@ export class ReaderView extends ItemView {
 		const entry = para ? this.offsetMap.get(para) : null;
 		if (!para || !entry || !this.contentNode?.contains(entry.element)) return false;
 		const len = this.offsetMap.charLength(para);
-		const spread = this.spreadOfChar(para, Math.min(anchor.char, Math.max(0, len - 1)), len);
-		if (spread === null) return false;
-		this.goToSpread(spread, false);
-		return true;
+		return this.land(() => this.rectsForCharRange(para, Math.min(anchor.char, Math.max(0, len - 1)), len)[0], false);
 	}
 
 	/** Every spread an element's rendered fragments land on — two, for a
@@ -4107,19 +5148,19 @@ export class ReaderView extends ItemView {
 	 *  to the page before it, and no tap on that page can clear it.
 	 *
 	 *  Range rects are per line box, so this sees each fragment separately. */
-	private spreadsForElement(el: HTMLElement, contentLeft: number, stride: number): Set<number> {
+	private spreadsForElement(el: HTMLElement, pageOf: PageOf): Set<number> {
 		const spreads = new Set<number>();
 		const range = document.createRange();
 		range.selectNodeContents(el);
 		for (const rect of Array.from(range.getClientRects())) {
 			if (rect.width <= 0 && rect.height <= 0) continue;
-			spreads.add(Math.floor((rect.left - contentLeft) / stride));
+			spreads.add(pageOf(rect));
 		}
 		// Nothing rendered (empty paragraph, or an element the range can't
 		// measure) — fall back to the union so it still maps somewhere rather
 		// than dropping out of bookmark detection entirely.
 		if (spreads.size === 0) {
-			spreads.add(Math.floor((el.getBoundingClientRect().left - contentLeft) / stride));
+			spreads.add(pageOf(el.getBoundingClientRect()));
 		}
 		return spreads;
 	}
@@ -4130,10 +5171,8 @@ export class ReaderView extends ItemView {
 	 *  direction, and what stops a page collecting a second bookmark when a
 	 *  reflow moves which paragraph opens it. */
 	private bookmarkIndexOnSpread(): number {
-		if (!this.contentNode) return -1;
-		const stride = this.getNavigationStride();
-		if (stride <= 0) return -1;
-		const contentLeft = this.contentNode.getBoundingClientRect().left;
+		const pageOf = this.readPages();
+		if (!this.contentNode || !pageOf) return -1;
 		for (let idx = 0; idx < this.savedHighlights.length; idx++) {
 			const saved = this.savedHighlights[idx];
 			if (saved.mode !== BOOKMARK_MODE.id) continue;
@@ -4145,7 +5184,7 @@ export class ReaderView extends ItemView {
 			// The offsetMap holds adjacent units too, so presence isn't presence
 			// on screen — same check the overlay painter makes.
 			if (!entry || !this.contentNode.contains(entry.element)) continue;
-			if (this.spreadsForElement(entry.element, contentLeft, stride).has(this.currentSpread)) return idx;
+			if (this.spreadsForElement(entry.element, pageOf).has(this.currentSpread)) return idx;
 		}
 		return -1;
 	}
@@ -4270,13 +5309,16 @@ export class ReaderView extends ItemView {
 		if (Platform.isMobile) return;
 		if (!this.savedHighlights.some((h) => h.aiState === "pending")) return;
 		const file = this.getCompanionDoc();
-		const provider = this.plugin.activeAiProvider();
+		const provider = activeProvider(this.plugin.settings);
 		if (!file || !provider) return;
+		this.queuedExchangesRunning = true;
 		try {
 			const res = await processPendingInFile(this.app, file, this.plugin.settings, provider);
 			if (res.resolved || res.failed) await this.reloadAnnotations();
 		} catch (err) {
 			console.error("[ThirdMindReader] processQueuedExchanges failed", err);
+		} finally {
+			this.queuedExchangesRunning = false;
 		}
 	}
 
@@ -4317,9 +5359,7 @@ export class ReaderView extends ItemView {
 		if (!cursorRange) return [];
 		const rects: DOMRect[] = [];
 		for (const range of this.offsetMap.cursorsToRanges(cursorRange)) {
-			for (const r of Array.from(range.getClientRects())) {
-				if (r.width > 0 && r.height > 0) rects.push(r);
-			}
+			rects.push(...textRects(range));
 		}
 		return rects;
 	}
@@ -4462,7 +5502,7 @@ export class ReaderView extends ItemView {
 	 *  and no AI turn only list when that quick-setting is on, so expanding one
 	 *  would scroll to a card that isn't there). */
 	private openConversationForHighlight(idx: number, saved: SavedHighlight): boolean {
-		if (!GLOSS_AI_MODES.has(saved.mode)) return false;
+		if (!isAiMode(saved.mode)) return false;
 		if (this.pane.isBareFlagged(saved) && !this.plugin.settings.showBareFlaggedConversations) {
 			return false;
 		}
@@ -4488,6 +5528,10 @@ export class ReaderView extends ItemView {
 		this.annotationPreview.hide();
 		this.editingNoteIdx = idx;
 		this.glossSurface.openInput("emphasise", rect, true);
+	}
+
+	capitalBook(): { path: string; title: string } | null {
+		return this.currentFile && this.book ? { path: this.currentFile.path, title: this.companionDocTitle() } : null;
 	}
 
 	private companionDocTitle(): string {
@@ -4575,8 +5619,7 @@ export class ReaderView extends ItemView {
 		overlay.className = "tmr-highlight-overlay";
 		const contentRect = this.contentNode.getBoundingClientRect();
 		for (const range of ranges) {
-			for (const r of Array.from(range.getClientRects())) {
-				if (r.width === 0 || r.height === 0) continue;
+			for (const r of textRects(range)) {
 				const rectEl = createDiv();
 				rectEl.className = "tmr-highlight-rect";
 				rectEl.style.left = `${r.left - contentRect.left}px`;
@@ -4609,6 +5652,7 @@ export class ReaderView extends ItemView {
 		this.clearHighlightOverlay();
 		window.getSelection()?.removeAllRanges();
 		this.syncScrim();
+		this.pageSettler?.refresh();
 	}
 
 	// ── Footnote / cross-reference tooltip ─────────────────────────────────────
@@ -4635,7 +5679,7 @@ export class ReaderView extends ItemView {
 			this.renderTooltip(
 				{
 					kind: "image",
-					imageSrc: img.getAttribute("src") ?? undefined,
+					imageHref: img.getAttribute(IMAGE_ATTR) ?? undefined,
 					caption: caption?.textContent?.trim() || undefined,
 				},
 				e,
@@ -4654,10 +5698,11 @@ export class ReaderView extends ItemView {
 	private renderTooltip(preview: EpubLinkPreview, e: MouseEvent): void {
 		const tooltip = this.ensureTooltipNode();
 		tooltip.empty();
-		if (preview.kind === "image" && preview.imageSrc) {
-			const img = createEl("img");
-			img.src = preview.imageSrc;
-			tooltip.appendChild(img);
+		if (preview.kind === "image" && preview.imageHref && this.book) {
+			const img = tooltip.createEl("img", { attr: { [IMAGE_ATTR]: preview.imageHref } });
+			void imageUrl(this.book, preview.imageHref).then((url) => {
+				if (url) img.src = url;
+			});
 			if (preview.caption?.trim()) {
 				tooltip.createEl("p", { cls: "tmr-tooltip-caption", text: preview.caption.trim() });
 			}
@@ -4721,10 +5766,17 @@ export class ReaderView extends ItemView {
 			const seg = createDiv({ cls: "tmr-progress-segment" });
 			seg.dataset.section = String(i);
 			seg.dataset.label = this.sections[i].label;
-			seg.style.flexGrow = String(this.sectionSpreadCounts[i] ?? 1);
+			seg.style.flexGrow = String(this.countsReady ? this.sectionSpreadCounts[i] ?? 1 : this.sourceShare(i));
 			seg.createDiv({ cls: "tmr-progress-segment-fill" });
 			this.progressBarEl.insertBefore(seg, backBtn);
 		}
+	}
+
+	/** Stands in for a chapter's page count in the bar, which only needs proportions. */
+	private sourceShare(sectionIdx: number): number {
+		const { startSpine, endSpine } = this.sections[sectionIdx];
+		const files = this.book?.spine.slice(startSpine, endSpine + 1) ?? [];
+		return Math.max(1, files.reduce((sum, file) => sum + (file.size ?? 0), 0) / 1500);
 	}
 
 	private updateProgress(): void {
@@ -4737,17 +5789,14 @@ export class ReaderView extends ItemView {
 		this.updateBookmarkButton();
 		const globalSpread = this.getGlobalSpread();
 		const total = Math.max(1, this.totalSpreads);
-		if (this.globalPageEl) this.globalPageEl.setText(`${globalSpread + 1} of ${total}`);
 
 		const currentSectionIdx = this.getCurrentSectionIndex();
 		const sectionStart = this.sectionStartSpreads[currentSectionIdx] ?? 0;
 		const sectionCount = this.sectionSpreadCounts[currentSectionIdx] ?? 1;
 		const localSpread = globalSpread - sectionStart;
 		const localPage = Math.max(1, localSpread + 1);
-		if (this.localPageEl) {
-			this.localPageEl.setText(`${localPage} / ${sectionCount}`);
-			this.localPageEl.toggleClass("tmr-page-info-max", localPage === sectionCount);
-		}
+		this.bookPage = this.currentBookPage(globalSpread);
+		this.globalPageEl?.setText(this.bookPageText("margin"));
 		// The phone toolbar's resting label (Mobile/Default). Rides updateProgress
 		// because that already runs on every navigation, and the section index it
 		// just resolved is exactly what the label needs.
@@ -4757,12 +5806,15 @@ export class ReaderView extends ItemView {
 		// the footer counter already derived — a render variant, not new modelling.
 		this.mobileLocalPage = localPage;
 		this.mobilePagesLeft = Math.max(0, sectionCount - localPage);
+		this.chapterMinutes = this.minutesLeft(currentSectionIdx, globalSpread + 1, total);
+		this.renderChapterCounter(localPage, sectionCount);
 		if (this.mobileFillEl) {
 			this.mobileFillEl.style.width = `${(localPage / Math.max(1, sectionCount)) * 100}%`;
 			this.mobileFillEl.toggleClass("tmr-mobile-progress-full", localPage >= sectionCount);
 		}
 		this.renderMobilePages();
 		this.layoutMobileProgress();
+		this.syncNavbarFill();
 
 		this.contentEl.querySelectorAll(".tmr-progress-segment").forEach((seg) => {
 			const sectionIdx = parseInt((seg as HTMLElement).dataset.section ?? "0", 10);
@@ -4859,12 +5911,7 @@ export class ReaderView extends ItemView {
 
 		const section = this.sections[targetSectionIdx];
 		if (!section) return;
-		const unitIdx = this.unitIndexBySection.get(section.id) ?? 0;
-		const sectionCount = this.sectionSpreadCounts[targetSectionIdx] ?? 1;
-		const offsetInSection = Math.min(Math.floor(sectionFraction * sectionCount), sectionCount - 1);
-		const offsetInUnit = this.getSpreadOffsetInUnitBySectionId(this.units[unitIdx], section.id);
-		const targetSpread = Math.max(0, Math.min(offsetInUnit + offsetInSection, (this.units[unitIdx]?.spreadCount ?? 1) - 1));
-		await this.mountCurrentUnit(unitIdx, targetSpread);
+		await this.mountSection(targetSectionIdx, true, (pages) => Math.min(Math.floor(sectionFraction * pages), pages - 1));
 	}
 
 	private savePosition(): void {
@@ -4891,18 +5938,20 @@ export class ReaderView extends ItemView {
 		// transient garbage — never persist it.
 		if (!Number.isFinite(this.currentUnitIndex) || !Number.isFinite(this.currentSpread)) return;
 		const existing = this.plugin.settings.bookPositions[path] ?? {};
-		// totalSpreads <= 1 means the pagination model isn't live yet (mid-load
-		// or mid-rebuild): getProgressFraction() would report 1 ("finished").
-		// Keep the previous pct; genuine one-spread books still get 1 on their
-		// first save because existing.pct starts undefined.
+		// The share read is unknown until every chapter is counted; the finished
+		// count saves it. Genuine one-spread books get 1 on their first save.
 		const livePct = this.getProgressFraction();
-		const pct = this.totalSpreads > 1 ? livePct : (existing.pct ?? livePct);
+		const pct = !this.countsReady ? existing.pct : this.totalSpreads > 1 ? livePct : (existing.pct ?? livePct);
 		this.plugin.settings.bookPositions[path] = {
 			...existing,
 			unitIndex: this.currentUnitIndex,
 			spread: this.currentSpread,
+			spine: this.getCurrentUnit()?.startSpine,
+			pages: this.getCurrentUnit()?.spreadCount,
 			anchor: anchor ?? undefined,
+			frontMatter: true,
 			pct,
+			pctDue: !this.countsReady || undefined,
 			// Activity, not opening: this runs on page turns (and the close flush),
 			// so a book left open in a background tab doesn't outrank one actually
 			// being read.
@@ -4910,24 +5959,42 @@ export class ReaderView extends ItemView {
 		};
 		// Position lives in data.json, not a vault file, so no vault event fires —
 		// poke any open Library so its card ticks live as the reader advances.
-		this.plugin.updateLibraryProgress(path, pct);
+		if (pct !== undefined) this.plugin.updateLibraryProgress(path, pct);
 	}
 
 	private schedulePositionSave(): void {
 		const path = this.currentFile?.path;
 		if (!path) return;
-		if (this.pendingPositionSave) window.clearTimeout(this.pendingPositionSave.timer);
-		const timer = window.setTimeout(() => this.flushPositionSave(), 800);
-		// Measured at the turn: `onClose` flushes from a view that may no longer be laid out.
-		this.pendingPositionSave = { path, timer, anchor: this.positionAnchorOnSpread() };
+		if (this.pendingPositionSave) {
+			window.clearTimeout(this.pendingPositionSave.timer);
+			window.clearTimeout(this.pendingPositionSave.anchorTimer);
+		}
+		const pending = {
+			path,
+			timer: window.setTimeout(() => this.flushPositionSave(), 800),
+			anchorTimer: 0,
+			anchor: null as PositionAnchor | null,
+			measured: false,
+		};
+		// Measured once the turn has settled, not during it, and before `onClose`
+		// can flush from a view that may no longer be laid out.
+		pending.anchorTimer = window.setTimeout(() => {
+			if (this.pendingPositionSave !== pending) return;
+			pending.anchor = this.positionAnchorOnSpread();
+			pending.measured = true;
+		}, ANCHOR_MEASURE_DELAY_MS);
+		this.pendingPositionSave = pending;
 	}
 
 	private flushPositionSave(): void {
 		const pending = this.pendingPositionSave;
 		if (!pending) return;
 		window.clearTimeout(pending.timer);
+		window.clearTimeout(pending.anchorTimer);
 		this.pendingPositionSave = null;
-		this.writeBookPosition(pending.path, pending.anchor);
+		const laidOut = (this.spreadEl?.clientWidth ?? 0) > 0;
+		const anchor = pending.measured ? pending.anchor : laidOut ? this.positionAnchorOnSpread() : null;
+		this.writeBookPosition(pending.path, anchor);
 		void this.plugin.persistSettings();
 	}
 
@@ -4936,14 +6003,78 @@ export class ReaderView extends ItemView {
 		const pos = this.previousPosition;
 		this.previousPosition = null;
 		this.turnsSinceAnchor = 0;
-		await this.mountCurrentUnit(pos.unitIndex, pos.spread);
+		const section = this.sectionIndexById.get(this.units[pos.unitIndex]?.sectionIds[0] ?? "");
+		if (section !== undefined) await this.mountSection(section, true, () => pos.spread);
+	}
+
+	private get timesChapters(): boolean {
+		return this.plugin.settings.chapterLeft === "time";
+	}
+
+	/** The margin counter by the bar: the page within the chapter, or the time left in it. */
+	private renderChapterCounter(page: number, count: number): void {
+		const el = this.localPageEl;
+		if (!el) return;
+		el.toggleClass("tmr-page-info-max", page === count);
+		const margin = this.progressBarEl?.offsetLeft ?? 0;
+		const tight = margin < ReaderView.COUNTER_MARGIN_PX;
+		el.parentElement?.toggleClass("tmr-footer-tight", tight);
+		if (this.chapterMinutes === null) {
+			el.setText(`${page} / ${count}`);
+			return;
+		}
+		el.setText(timeLeftLabel(this.chapterMinutes));
+		if (tight || el.offsetLeft + el.offsetWidth + ReaderView.COUNTER_GAP_PX <= margin) return;
+		el.setText(timeLeftLabel(this.chapterMinutes, true));
+	}
+
+	/** Includes the page on screen, which has only just been opened. */
+	private minutesLeft(sectionIdx: number, page: number, total: number): number | null {
+		if (!this.pace || !this.timesChapters) {
+			this.pace?.forgetPlace();
+			return null;
+		}
+		const wordsPerTurn = (idx: number) => {
+			const chapter = this.sectionExtras.get(`${this.sections[idx]?.id}@${this.measurementBucketKey}`)?.words;
+			return chapter === undefined ? undefined : chapter / Math.max(1, this.sectionSpreadCounts[idx] ?? 1);
+		};
+		const words = wordsPerTurn(sectionIdx);
+		if (words === undefined) return null;
+		// Two short chapters can share a spread, and both are read before it turns.
+		const shared = (this.getCurrentUnit()?.sectionIds ?? []).filter((id) => this.sectionIndexById.get(id) !== sectionIdx);
+		const onScreen = shared.reduce((sum, id) => sum + (wordsPerTurn(this.sectionIndexById.get(id) ?? -1) ?? 0), words);
+		this.pace.moveTo({ page, total, words: onScreen }, this.isReading());
+		return ((this.mobilePagesLeft + 1) * words) / this.pace.wordsPerMinute;
+	}
+
+	/** The clock stops for anything that isn't reading: selecting, annotating, typing,
+	 *  an open pane, another tab or app. */
+	private isReading(): boolean {
+		const { workspace } = this.app;
+		const selection = window.getSelection();
+		// A phone or tablet drawer covers the page, unless it's pinned beside it.
+		const beside = (split: { collapsed: boolean; isPinned?: boolean }) =>
+			!Platform.isMobile || split.collapsed || split.isPinned === true;
+		return !document.hidden
+			&& workspace.getActiveViewOfType(ReaderView) === this
+			&& (Platform.isMobile || document.hasFocus())
+			&& beside(workspace.leftSplit) && beside(workspace.rightSplit)
+			&& !this.isGlossActive() && !this.isExtending
+			&& !this.pane.isOpen && !this.tocOpen && !this.searchOpen
+			&& (!selection || selection.isCollapsed)
+			&& !isTextInputFocused()
+			&& !document.querySelector(".modal-container");
+	}
+
+	refreshChapterPlace(): void {
+		if (this.sections.length) this.updateProgress();
+		else this.renderMobilePages();
 	}
 
 	/** Copy under the phone bar. Two triggers, hence its own method: navigating
 	 *  changes the numbers, revealing the chrome changes which of them is shown.
-	 *  Reading state gets the bare page number (Mobile/Default); chrome-up gets
-	 *  the Apple-Books "N pages left in chapter" line (Mobile/UIActive), which
-	 *  is the information the mobile design says a reader actually wants.
+	 *  One state gets the book page and the other what's left in the chapter, in
+	 *  turns or in time; `phoneReadingLine` says which shows while reading.
 	 *
 	 *  On a chrome toggle the wording waits for the caption to finish travelling,
 	 *  behind a cross-fade: written immediately it reads as two events in the
@@ -4961,10 +6092,9 @@ export class ReaderView extends ItemView {
 		const chromeUp = this.contentEl.hasClass("tmr-chrome-visible");
 		const write = () => {
 			const left = this.mobilePagesLeft;
-			// Resting state only (Mobile/Default/BookmarkActive): a bookmarked
-			// page turns the caption `--bookmark` and gains a glyph. Chrome-up
-			// says "N pages left in chapter", where a mark would mean nothing —
-			// the toolbar's own button is carrying that state by then.
+			const showsBookPage = chromeUp !== (this.plugin.settings.phoneReadingLine === "page");
+			// Resting state only (Mobile/Default/BookmarkActive): with the chrome
+			// up, the toolbar's own button carries the bookmark.
 			const marked = !chromeUp && this.spreadBookmarked;
 			el.empty();
 			el.toggleClass("tmr-mobile-pages-marked", marked);
@@ -4972,11 +6102,13 @@ export class ReaderView extends ItemView {
 				setIcon(el.createSpan({ cls: "tmr-mobile-pages-icon" }), BOOKMARK_MODE.icon);
 			}
 			el.createSpan({
-				text: !chromeUp
-					? String(this.mobileLocalPage)
+				text: showsBookPage
+					? this.bookPageText(chromeUp ? "full" : "short")
 					: left === 0
 						? "Chapter complete"
-						: `${left} page${left === 1 ? "" : "s"} left in chapter`,
+						: this.chapterMinutes !== null
+						? timeLeftLabel(this.chapterMinutes)
+						: `${left} ${this.verticalPages ? "scroll" : "tap"}${left === 1 ? "" : "s"} left in chapter`,
 			});
 			this.mobilePagesChromeUp = chromeUp;
 		};
@@ -5011,8 +6143,8 @@ export class ReaderView extends ItemView {
 	/** Publishes Obsidian's navbar rect to CSS as four custom properties, which
 	 *  is the whole of the phone progress-bar geometry: at rest the bar is the
 	 *  navbar's *straight run* (width − height, the span between the pill's two
-	 *  round caps) sitting on its bottom edge; with the chrome up it grows to
-	 *  the navbar's full rect, so the translucent navbar reads as the bar.
+	 *  round caps) sitting on its bottom edge; with the chrome up it fades out
+	 *  and takes the navbar's full rect, so the navbar carries the fill.
 	 *
 	 *  Measured, not hardcoded, because the navbar's size and inset vary by
 	 *  device and by the floating-nav setting. `getNavbarSlot()` reports layout
@@ -5056,17 +6188,13 @@ export class ReaderView extends ItemView {
 		const backBtn = this.contentEl.querySelector<HTMLElement>(".tmr-progress-back");
 		const marker = this.contentEl.querySelector<HTMLElement>(".tmr-progress-back-marker");
 		if (!backBtn) return;
-		if (!this.previousPosition || !this.progressBarEl) {
+		if (!this.previousPosition || !this.progressBarEl || !this.units[this.previousPosition.unitIndex]) {
+			this.contentEl.removeClass("tmr-back-showing");
 			backBtn.addClass("tmr-hidden");
 			marker?.addClass("tmr-hidden");
 			return;
 		}
-		const prevUnit = this.units[this.previousPosition.unitIndex];
-		if (!prevUnit) {
-			backBtn.addClass("tmr-hidden");
-			marker?.addClass("tmr-hidden");
-			return;
-		}
+		this.contentEl.addClass("tmr-back-showing");
 		// Pill and dot share the anchor's lifetime — both go when it expires,
 		// which `previousPosition === null` above has already handled.
 		marker?.removeClass("tmr-hidden");
@@ -5147,7 +6275,9 @@ export class ReaderView extends ItemView {
 	 *  a set/clear pair at four call sites, which is how these drift. */
 	private syncScrim(): void {
 		if (!Platform.isMobile) return;
-		this.contentEl.toggleClass("tmr-scrim", this.searchOpen || this.glossSurface.inputOpen);
+		const typing = this.glossSurface.inputOpen && !this.glossSurface.inputAwaitingFocus;
+		this.contentEl.toggleClass("tmr-scrim", this.searchOpen || typing);
+		this.contentEl.toggleClass("tmr-gloss-input-up", this.glossSurface.inputOpen);
 	}
 
 	/** Route a confirmed tap: edge strips turn pages, everything else toggles
@@ -5163,7 +6293,7 @@ export class ReaderView extends ItemView {
 		if (this.searchOpen || this.glossSurface.inputOpen) return;
 		if (this.annotationPreview.hoveredIdx !== -1 || this.referenceTapEl) return;
 		const target = e.target as Element | null;
-		if (target?.closest("button, a[href], input, textarea, .tmr-footer, .tmr-toc, .tmr-highlights-panel, .tmr-search-results")) return;
+		if (target?.closest("button, a[href], input, textarea, .tmr-capital, .tmr-footer, .tmr-toc, .tmr-highlights-panel")) return;
 		// A tap that ends a selection belongs to the gloss grammar — the GlossBar
 		// is opening over it and a page turn would yank the text out from under.
 		const sel = window.getSelection();
@@ -5253,7 +6383,7 @@ export class ReaderView extends ItemView {
 	 *  buys a calmer page. On iPad it buys nothing: Obsidian renders no navbar on
 	 *  a tablet, so the resize *is* the whole visible effect. Hence the gate on
 	 *  form factor rather than `isMobile`. */
-	private syncMobileChrome(): void {
+	syncMobileChrome(): void {
 		if (!Platform.isMobile) return;
 		// A full-screen pane owns the phone: the chrome tap that opened it must not
 		// leave the navbar floating over its chat box, or the status bar over its
@@ -5278,6 +6408,42 @@ export class ReaderView extends ItemView {
 		// the chrome state, and this runs on every change of it.
 		this.layoutMobileProgress();
 		this.renderMobilePages();
+		this.syncNavbarFill();
+	}
+
+	/** Paints chapter progress onto Obsidian's navbar, which is opaque and would
+	 *  otherwise hide our own bar whenever it is up. Body-level, so only the
+	 *  active reader writes it, and only an inactive one with no reader to hand
+	 *  over to clears it. */
+	private syncNavbarFill(): void {
+		if (!Platform.isMobile) return;
+		const body = document.body;
+		const active = this.app.workspace.getActiveViewOfType(ReaderView);
+		if (active !== this) {
+			if (!active) ReaderView.clearNavbarFill();
+			return;
+		}
+		const root = this.contentEl;
+		if (!root.hasClass("tmr-navbar-tracked")) {
+			ReaderView.clearNavbarFill();
+			return;
+		}
+		const width = parseFloat(root.style.getPropertyValue("--tmr-nav-w"));
+		const height = parseFloat(root.style.getPropertyValue("--tmr-nav-h"));
+		const full = this.mobilePagesLeft === 0;
+		const fraction = this.mobileLocalPage / Math.max(1, this.mobileLocalPage + this.mobilePagesLeft);
+		const edge = full ? "100%" : `${height / 2 + fraction * Math.max(0, width - height)}px`;
+		const color = getComputedStyle(root).getPropertyValue(full ? "--color-success" : "--primary").trim();
+		body.style.setProperty("--tmr-navbar-fill-edge", edge);
+		body.style.setProperty("--tmr-navbar-fill-color", color);
+		body.addClass("tmr-navbar-fill");
+	}
+
+	private static clearNavbarFill(): void {
+		const body = document.body;
+		body.removeClass("tmr-navbar-fill");
+		body.style.removeProperty("--tmr-navbar-fill-edge");
+		body.style.removeProperty("--tmr-navbar-fill-color");
 	}
 
 	/** Capacitor's native StatusBar plugin, or null off-device.
@@ -5355,6 +6521,10 @@ export class ReaderView extends ItemView {
 		this.registerDomEvent(btn, "click", () => void this.moveToMainWindow());
 	}
 
+	private syncFrameClearance(): void {
+		this.contentEl.toggleClass("tmr-clear-frame", underWindowButtons(this.contentEl));
+	}
+
 	private async moveToMainWindow(): Promise<void> {
 		const file = this.currentFile;
 		if (!file) return;
@@ -5380,6 +6550,7 @@ export default class ThirdMindReader extends Plugin {
 	/** Set before any view can open, so a book restored at launch can't stack the
 	 *  cheat sheet on top of the setup prompt. */
 	librarySetupPending = false;
+	private glossbarSheet: CSSStyleSheet | null = null;
 	/** Debounce timer collapsing a burst of vault events (e.g. a folder move) into
 	 *  a single Library re-scan. */
 	private _libraryRefreshTimer: number | null = null;
@@ -5400,10 +6571,10 @@ export default class ThirdMindReader extends Plugin {
 			"tmr-icon-book-search",
 			'<g transform="scale(4.1667)" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20"/><circle cx="10.5" cy="8" r="2.5"/><path d="m13.3 10.8 1.7 1.7"/></g>',
 		);
-		this.injectFonts();
+		this.register(addBundledFonts());
 		this.registerView(READER_VIEW_TYPE, (leaf) => new ReaderView(leaf, this));
 		this.registerView(LIBRARY_VIEW_TYPE, (leaf) => new LibraryView(leaf, this));
-		this.registerExtensions(["epub"], READER_VIEW_TYPE);
+		this.registerExtensions(READER_EXTENSIONS, READER_VIEW_TYPE);
 		this.addSettingTab(new TmrSettingTab(this.app, this));
 		this.addRibbonIcon("library", "Open Library", () => this.activateLibraryView());
 		this.addReaderCommands();
@@ -5433,7 +6604,7 @@ export default class ThirdMindReader extends Plugin {
 			if (!href) return;
 			// Drop any `#heading` / `^block` subpath before the extension test.
 			const linkpath = getLinkpath(href);
-			if (!linkpath.endsWith(".epub")) return;
+			if (!READER_EXTENSIONS.some((ext) => linkpath.endsWith(`.${ext}`))) return;
 			const file = this.app.metadataCache.getFirstLinkpathDest(
 				linkpath,
 				this.app.workspace.getActiveFile()?.path ?? "",
@@ -5473,6 +6644,27 @@ export default class ThirdMindReader extends Plugin {
 		this.addChild(this.pdfGloss);
 
 		this.app.workspace.onLayoutReady(() => void this.repairCompanionSourceLinks());
+		if (Platform.isMobile) this.app.workspace.onLayoutReady(() => this.watchNativeChrome());
+	}
+
+	private watchNativeChrome(): void {
+		const { workspace } = this.app;
+		const reader = (): ReaderView | null => workspace.getActiveViewOfType(ReaderView);
+		registerNativeChrome(this, {
+			ownsScreen: () => workspace.leftSplit.collapsed && workspace.rightSplit.collapsed
+				&& !!(reader() ?? workspace.getActiveViewOfType(LibraryView)),
+			sidebarOverView: () => {
+				const view = workspace.getMostRecentLeaf(workspace.rootSplit)?.view;
+				if (!(view instanceof ReaderView || view instanceof LibraryView)) return false;
+				const open = [workspace.leftSplit, workspace.rightSplit].filter((s) => !s.collapsed);
+				return open.length > 0 && open.every((s) => {
+					const el = (s as unknown as { containerEl?: HTMLElement }).containerEl;
+					return !!el && el.ownerDocument !== document;
+				});
+			},
+			onTake: () => reader()?.syncMobileChrome(),
+			onSheetKeyboard: (up) => reader()?.onSheetKeyboard(up),
+		});
 	}
 
 	/** Companion docs created before 2026-07-24 wrote `source:` unquoted, which
@@ -5623,7 +6815,7 @@ export default class ThirdMindReader extends Plugin {
 	/** Heading lookup by a callout key's first element, for a book that isn't open. */
 	private async noteSectionsFor(book: TFile): Promise<(first: number) => NoteSection | null> {
 		if (book.extension === "pdf") return pdfNoteSections(this.app, book);
-		const parsed = await parseEpub(await this.app.vault.readBinary(book));
+		const parsed = await parseBook(await this.app.vault.readBinary(book), book.extension);
 		revokeImageUrls(parsed);
 		const sections = bookSections(parsed);
 		return (spine) => spineNoteSection(sections, spine);
@@ -5696,6 +6888,12 @@ export default class ThirdMindReader extends Plugin {
 					delete this.settings.libraryOverrides[oldPath];
 					changed = true;
 				}
+				const capitals = this.settings.capitalsByBook[oldPath];
+				if (capitals) {
+					this.settings.capitalsByBook[newPath] = capitals;
+					delete this.settings.capitalsByBook[oldPath];
+					changed = true;
+				}
 				if (changed) void this.persistSettings();
 				invalidateMetaCache(oldPath);
 				invalidateMetaCache(newPath);
@@ -5751,12 +6949,14 @@ export default class ThirdMindReader extends Plugin {
 	}
 
 	onunload(): void {
-		document.getElementById("tmr-bundled-fonts")?.remove();
+		disposeCapitals();
+		invalidateMetaCache();
 		document.body.removeClass("tmr-3c-opaque");
 	}
 
 	private applyBodyClasses(): void {
 		document.body.toggleClass("tmr-3c-opaque", !this.settings.translucent3c);
+		this.applyGlossbarCss();
 	}
 
 	/** The reader view of the currently-active leaf, or null. Reader commands
@@ -5786,6 +6986,16 @@ export default class ThirdMindReader extends Plugin {
 			id: "show-reader-help",
 			name: "How to use the reader",
 			callback: () => new HelpModal(this.app, this.settings).open(),
+		});
+		this.addCommand({
+			id: "choose-chapter-initials",
+			name: "Choose chapter initials for this book",
+			checkCallback: (checking) => {
+				const book = this.activeReaderView()?.capitalBook();
+				if (!book) return false;
+				if (!checking) new CapitalPickerModal(this.app, this, book).open();
+				return true;
+			},
 		});
 		this.addCommand({
 			id: "open-annotations",
@@ -5853,6 +7063,16 @@ export default class ThirdMindReader extends Plugin {
 			},
 		});
 		this.addCommand({
+			id: "import-pdf-highlights",
+			name: "Import highlights saved in this PDF",
+			checkCallback: (checking) => {
+				const pdf = this.pdfGloss?.activeController();
+				if (!pdf) return false;
+				if (!checking) void pdf.importHighlights();
+				return true;
+			},
+		});
+		this.addCommand({
 			// No default hotkey: 3C-mode toggling is the least-used reader action
 			// and Shift+Mod+3 clashes with the macOS screenshot shortcut. Exposed
 			// for users to bind to a combo of their choosing.
@@ -5879,20 +7099,11 @@ export default class ThirdMindReader extends Plugin {
 		});
 	}
 
-	/** The provider an exchange should be sent to, or null when none is
-	 *  configured. Mirrors the pane's resolution: explicit primary, else first. */
-	activeAiProvider(): AiProvider | null {
-		const primary = this.settings.aiProviders.find(
-			(p) => p.id === this.settings.aiDefaults.primaryProviderId,
-		);
-		return primary ?? this.settings.aiProviders[0] ?? null;
-	}
-
 	/** Drain every companion doc flagged with pending exchanges (Mobile spec,
 	 *  Tier 1). Vault-wide and book-agnostic — the docs are found through
 	 *  `metadataCache`, so nothing has to be open. */
 	private async processPendingAiRequests(): Promise<void> {
-		const provider = this.activeAiProvider();
+		const provider = activeProvider(this.settings);
 		if (!provider) {
 			new Notice("No AI provider configured — open plugin settings.");
 			return;
@@ -5930,31 +7141,15 @@ export default class ThirdMindReader extends Plugin {
 		}
 	}
 
-	private injectFonts(): void {
-		document.getElementById("tmr-bundled-fonts")?.remove();
-		// `url` is a base64 data URL baked into main.js at build time (see the
-		// font imports at the top of this file), so the @font-face sources are
-		// self-contained and render wherever the plugin runs — no reliance on a
-		// fonts/ folder on disk, which BRAT never delivers to testers.
-		const faces: { family: string; weight: string; style: string; url: string }[] = [
-			{ family: "Rosarivo", weight: "400", style: "normal", url: RosarivoRegular },
-			{ family: "Rosarivo", weight: "400", style: "italic", url: RosarivoItalic },
-			{ family: "Labrada", weight: "100 900", style: "normal", url: LabradaRegular },
-			{ family: "Labrada", weight: "100 900", style: "italic", url: LabradaItalic },
-			{ family: "Kode Mono", weight: "400 700", style: "normal", url: KodeMono },
-		];
-		const css = faces.map(({ family, weight, style, url }) =>
-			`@font-face { font-family: "${family}"; font-weight: ${weight}; font-style: ${style}; src: url("${url}") format("truetype"); }`
-		).join("\n");
-
-		// obsidianmd/no-forbidden-elements is switched off for this file in
-		// eslint.config.mjs because of this one site: the @font-face data-URLs
-		// are compiled into main.js (esbuild dataurl loader), so this CSS only
-		// exists at runtime and can't live in styles.css.
-		const el = createEl("style");
-		el.id = "tmr-bundled-fonts";
-		el.textContent = css;
-		document.head.appendChild(el);
+	private applyGlossbarCss(): void {
+		// Before iOS 16.4 there are no constructed sheets; options keep their default colours there.
+		if (!("adoptedStyleSheets" in document)) return;
+		if (!this.glossbarSheet) {
+			const sheet = this.glossbarSheet = new CSSStyleSheet();
+			document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+			this.register(() => { document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== sheet); });
+		}
+		this.glossbarSheet.replaceSync(glossbarCss(this.settings));
 	}
 
 	/** Open a Library book in its own tab, in whichever viewer owns its format:
@@ -6009,8 +7204,12 @@ export default class ThirdMindReader extends Plugin {
 		this.freshInstall = data === null;
 		this.settings.seenOnce = { ...this.settings.seenOnce };
 		this.settings.bookPositions = { ...this.settings.bookPositions };
-		configureLibraryPaths(this.settings.libraryRoot, this.settings.annotationsFolder);
+		this.settings.capitalsByBook = { ...this.settings.capitalsByBook };
+		this.settings.capitalsExcluded = [...this.settings.capitalsExcluded];
+		if (!isCapitalChoice(this.settings.chapterInitials)) this.settings.chapterInitials = DEFAULT_SETTINGS.chapterInitials;
+		configureLibraryPaths(this.settings.libraryRoot, this.settings.annotationsFolder, this.settings.annotationsNoteName);
 		this.settings.systemPrompts = { ...this.settings.systemPrompts };
+		this.settings.glossbar = { ...this.settings.glossbar };
 		let needsPersist = this.migrateApiKeysToSecretStorage();
 		// Migration: prompts used to be saved in full whether edited or not, which
 		// froze untouched ones at the default of the day. Unedited copies go.
@@ -6048,10 +7247,16 @@ export default class ThirdMindReader extends Plugin {
 			this.settings.readerAdjacentPages = "muted";
 			needsPersist = true;
 		}
+		if (this.adoptQuickHighlight(data?.quickHighlight)) needsPersist = true;
 		// Object.assign copies unknown stored keys onto settings, so the migrated
 		// booleans have to be deleted after reading or they persist forever.
 		const legacy = (data ?? {}) as Record<string, unknown>;
 		const stored = this.settings as unknown as Record<string, unknown>;
+		if ("phoneChapterLeft" in stored) {
+			if (stored.phoneChapterLeft === "time") this.settings.chapterLeft = "time";
+			delete stored.phoneChapterLeft;
+			needsPersist = true;
+		}
 		if (legacy.helpShown === true) { this.settings.seenOnce["help-modal"] = true; needsPersist = true; }
 		if ("feedbackHintShown" in stored || "helpShown" in stored) {
 			delete stored.feedbackHintShown;
@@ -6065,6 +7270,16 @@ export default class ThirdMindReader extends Plugin {
 			needsPersist = true;
 		}
 		if (needsPersist) await this.persistSettings();
+	}
+
+	/** `mobile` was stored as off on every install, chosen or not, so its off says nothing.
+	 *  An off on desktop was chosen, and stands for both. */
+	private adoptQuickHighlight(stored: { desktop?: boolean; touch?: boolean; mobile?: boolean } | undefined): boolean {
+		const defaults = DEFAULT_SETTINGS.quickHighlight;
+		const desktop = stored?.desktop ?? defaults.desktop;
+		const touch = stored?.touch ?? (stored?.mobile || desktop);
+		this.settings.quickHighlight = { desktop, touch };
+		return stored !== undefined && (stored.touch === undefined || stored.mobile !== undefined);
 	}
 
 	/** Whether this prompt has already fired in this vault. */
@@ -6109,7 +7324,7 @@ export default class ThirdMindReader extends Plugin {
 	 *  `apiKeyId` reference is persisted, never the key itself. */
 	async persistSettings(): Promise<void> {
 		await this.adoptNewerPositions();
-		configureLibraryPaths(this.settings.libraryRoot, this.settings.annotationsFolder);
+		configureLibraryPaths(this.settings.libraryRoot, this.settings.annotationsFolder, this.settings.annotationsNoteName);
 		const data: ThirdMindReaderSettings = {
 			...this.settings,
 			aiProviders: this.settings.aiProviders.map((p) => {
@@ -6144,9 +7359,12 @@ export default class ThirdMindReader extends Plugin {
 		this.app.workspace.getLeavesOfType(READER_VIEW_TYPE).forEach((leaf) => {
 			const view = leaf.view;
 			if (view instanceof ReaderView) {
+				view.syncPageFlow();
+				view.syncCapitals();
 				view.applyThemeClasses();
 				view.applyAiFeaturesState();
 				view.applyReaderAppearance();
+				view.refreshChapterPlace();
 			}
 		});
 		this.app.workspace.getLeavesOfType(LIBRARY_VIEW_TYPE).forEach((leaf) => {
@@ -6214,42 +7432,28 @@ const APPEARANCE_SAMPLE = [
 	"I did not wish to live what was not life, living is so dear; nor did I wish to practise resignation, unless it was quite necessary.",
 ];
 
-const SYSTEM_PROMPT_MODES: { id: AiPromptMode; label: string; desc: string }[] = [
-	{ id: "explain", label: "Explain", desc: "Concise, knowledge-only answers." },
-	{ id: "examine", label: "Examine", desc: "In-depth research with cited footnotes." },
-	{ id: "exclaim", label: "Exclaim", desc: "Warm, empathetic response to a reaction." },
-	{ id: "enquiry", label: "Enquiry", desc: "Open-ended, conversational discussion." },
-];
-
-/** A settings sub-page drawn imperatively. Unlike a declarative page it isn't
- *  re-resolved by name while open, so renaming what it edits can't blank it. */
-function customSettingPage(render: (el: HTMLElement) => void): SettingPage {
-	return new (class extends SettingPage {
-		display(): void {
-			this.containerEl.empty();
-			render(this.containerEl);
-		}
-	})();
-}
-
-class TmrSettingTab extends PluginSettingTab {
+export class TmrSettingTab extends PluginSettingTab {
 	constructor(app: App, private plugin: ThirdMindReader) {
 		super(app, plugin);
 	}
 
 	/** Committed on blur/Enter rather than per keystroke, so a half-typed path
-	 *  never becomes a real folder setting. */
+	 *  or name never becomes a real setting. */
+	private commitOnBlur(input: HTMLInputElement, commit: (raw: string) => void): void {
+		input.addEventListener("blur", () => commit(input.value));
+		input.addEventListener("keydown", (e) => {
+			if (e.key === "Enter") {
+				e.preventDefault();
+				input.blur();
+			}
+		});
+	}
+
 	private addFolderInput(setting: Setting, value: string, placeholder: string, commit: (raw: string) => void): void {
 		setting.addText((t) => {
 			t.setPlaceholder(placeholder).setValue(value);
 			new FolderSuggest(this.app, t.inputEl);
-			t.inputEl.addEventListener("blur", () => commit(t.inputEl.value));
-			t.inputEl.addEventListener("keydown", (e) => {
-				if (e.key === "Enter") {
-					e.preventDefault();
-					t.inputEl.blur();
-				}
-			});
+			this.commitOnBlur(t.inputEl, commit);
 		});
 	}
 
@@ -6275,6 +7479,24 @@ class TmrSettingTab extends PluginSettingTab {
 		this.addFolderInput(setting, this.plugin.settings.annotationsFolder, defaultAnnotationsPath(), (raw) => {
 			if (raw.trim() === this.plugin.settings.annotationsFolder) return;
 			void this.plugin.applyAnnotationsFolder(raw).then(() => this.update());
+		});
+	}
+
+	private renderNoteNameSetting(setting: Setting): void {
+		setting.setDesc(`{{title}} stands for the book's title, so the note for Dune will be called "${companionDocName("Dune")}". Existing notes keep their names, and you can rename them yourself without losing the link to the book.`);
+		setting.addText((t) => {
+			t.setPlaceholder(DEFAULT_NOTE_NAME).setValue(this.plugin.settings.annotationsNoteName);
+			this.commitOnBlur(t.inputEl, (raw) => {
+				if (raw === this.plugin.settings.annotationsNoteName) return;
+				const name = cleanNoteName(raw);
+				if (name === null) {
+					new Notice("The note name needs {{title}} in it, so each book gets its own note.");
+					t.setValue(this.plugin.settings.annotationsNoteName);
+					return;
+				}
+				this.plugin.settings.annotationsNoteName = name;
+				void this.plugin.saveSettings().then(() => this.update());
+			});
 		});
 	}
 
@@ -6305,6 +7527,35 @@ class TmrSettingTab extends PluginSettingTab {
 							name: "Font",
 							desc: "Reader default is Labrada in 3C mode and Obsidian's text font otherwise.",
 							control: { type: "dropdown", key: "readerFont", options: fontOptions },
+						},
+						{
+							type: "page",
+							name: "Chapter initials",
+							desc: "The ornamental capital that opens each chapter. A book's menu in the Library can pick one for that book alone.",
+							displayValue: () => {
+								const { capitalsMode, chapterInitials } = this.plugin.settings;
+								return capitalsMode === "one" ? CAPITAL_CHOICES[chapterInitials] ?? "" : CAPITAL_MODES[capitalsMode];
+							},
+							items: [
+								{
+									name: "Mode",
+									desc: "New each open picks a style from the rotation every time you open a book. Vary by book gives each book a style of its own and keeps it. One style uses the same one everywhere.",
+									control: { type: "dropdown", key: "capitalsMode", options: CAPITAL_MODES },
+								},
+								{
+									name: "Style",
+									searchable: false,
+									visible: () => this.plugin.settings.capitalsMode === "one",
+									render: (setting) => this.renderCapitalPicker(setting),
+								},
+								{
+									name: "In rotation",
+									desc: "Styles with a border are in the rotation. Click one to add or remove it.",
+									searchable: false,
+									visible: () => this.plugin.settings.capitalsMode !== "one",
+									render: (setting) => this.renderCapitalPool(setting),
+								},
+							],
 						},
 						{
 							name: "Use Obsidian's text size",
@@ -6367,12 +7618,41 @@ class TmrSettingTab extends PluginSettingTab {
 							format: percent,
 						}),
 						{
+							name: "Page turns",
+							desc: Platform.isPhone
+								? "Vertical pages turn with a swipe up, and a selection can run on past the end of the page. Applies to this phone only."
+								: "Vertical pages turn with a scroll, ↑ and ↓, or the space bar. Applies to this device only.",
+							visible: Platform.isPhone || !Platform.isMobile,
+							control: { type: "dropdown", key: "pageFlow", options: { vertical: "Vertical", paged: "Sideways" } },
+						},
+						{
 							name: "Neighbouring pages",
-							desc: "The edges of the previous and next pages that show in the side margins on desktop. Phones and tablets always hide them.",
+							desc: "The edges of the previous and next pages that show in the side margins on desktop, when pages turn sideways. Phones and tablets always hide them.",
 							control: {
 								type: "dropdown",
 								key: "readerAdjacentPages",
 								options: { visible: "Visible", muted: "Muted", hidden: "Hidden" },
+							},
+						},
+						{
+							name: "Line under page",
+							desc: "What it says while you read. The other one shows when the toolbar is up.",
+							visible: Platform.isPhone,
+							control: {
+								type: "dropdown",
+								key: "phoneReadingLine",
+								options: { page: "Book page number", left: "Left in chapter" },
+							},
+						},
+						{
+							name: "Left in chapter",
+							desc: `${Platform.isPhone
+								? "Count what's left in scrolls or taps, or in time at your own pace."
+								: "Beside the progress bar, show which page of the chapter you're on, or the time left in it at your own pace."} The pace is learned from your page turns on this device, and the clock stops while you select, annotate or type.`,
+							control: {
+								type: "dropdown",
+								key: "chapterLeft",
+								options: { turns: Platform.isPhone ? "Scrolls or taps" : "Page count", time: "Time" },
 							},
 						},
 						{
@@ -6446,24 +7726,19 @@ class TmrSettingTab extends PluginSettingTab {
 				await this.plugin.saveSettings();
 				this.update();
 			}));
-		// Created between the reset button and the slider so the row reads
-		// [reset] [18] [────●────], the same order as Obsidian's own.
-		const value = setting.controlEl.createSpan({
-			cls: "tmr-setting-slider-value",
-			text: spec.format(spec.current),
-		});
 		setting.addSlider(s => {
 			s.setLimits(spec.min, spec.max, spec.step)
+				.setDisplayFormat(spec.format)
 				.setValue(spec.current)
 				.setInstant(false)
 				.onChange(async (n) => {
 					spec.save(n);
 					await this.plugin.saveSettings();
 				});
+			const { sampleVar } = spec;
+			if (!sampleVar) return;
 			s.sliderEl.addEventListener("input", () => {
-				const n = Number(s.sliderEl.value);
-				value.setText(spec.format(n));
-				if (spec.sampleVar) this.sampleEl?.style.setProperty(spec.sampleVar[0], `${n}${spec.sampleVar[1]}`);
+				this.sampleEl?.style.setProperty(sampleVar[0], `${s.sliderEl.value}${sampleVar[1]}`);
 			});
 		});
 	}
@@ -6479,6 +7754,35 @@ class TmrSettingTab extends PluginSettingTab {
 		return () => {
 			if (this.sampleEl === sample) this.sampleEl = null;
 		};
+	}
+
+	private renderCapitalPicker(setting: Setting): () => void {
+		setting.settingEl.addClass("tmr-settings-capital-row");
+		const grid = renderCapitalGrid(setting.settingEl, this.plugin, "A", [
+			...CAPITAL_FAMILIES.map((family) => ({ choice: family.id, label: family.name, family })),
+			{ choice: "classic", label: CAPITAL_CHOICES.classic, family: null },
+			{ choice: "off", label: CAPITAL_CHOICES.off, family: null, look: "plain" as const },
+		], (choice) => {
+			if (choice !== null) void this.setControlValue("chapterInitials", choice);
+		});
+		grid.select(this.plugin.settings.chapterInitials);
+		return () => grid.el.remove();
+	}
+
+	private renderCapitalPool(setting: Setting): () => void {
+		setting.settingEl.addClass("tmr-settings-capital-row");
+		const settings = this.plugin.settings;
+		const showPool = () => grid.select(...capitalPool(settings.capitalsExcluded).map((f) => f.id));
+		const grid = renderCapitalGrid(setting.settingEl, this.plugin, "A",
+			CAPITAL_FAMILIES.map((family) => ({ choice: family.id, label: family.name, family })),
+			(id) => {
+				if (id === null) return;
+				settings.capitalsExcluded = toggleInPool(settings.capitalsExcluded, id);
+				showPool();
+				void this.plugin.saveSettings();
+			});
+		showPool();
+		return () => grid.el.remove();
 	}
 
 	/** The sample sits outside the reader, so the reader's default font is
@@ -6502,6 +7806,11 @@ class TmrSettingTab extends PluginSettingTab {
 		settings.readerLineWidth = DEFAULT_SETTINGS.readerLineWidth;
 		settings.readerMargins = DEFAULT_SETTINGS.readerMargins;
 		settings.readerAdjacentPages = DEFAULT_SETTINGS.readerAdjacentPages;
+		this.app.saveLocalStorage(PAGE_FLOW_KEY, null);
+		settings.capitalsMode = DEFAULT_SETTINGS.capitalsMode;
+		settings.chapterInitials = DEFAULT_SETTINGS.chapterInitials;
+		settings.phoneReadingLine = DEFAULT_SETTINGS.phoneReadingLine;
+		settings.chapterLeft = DEFAULT_SETTINGS.chapterLeft;
 		settings.translucent3c = DEFAULT_SETTINGS.translucent3c;
 		await this.plugin.saveSettings();
 		this.update();
@@ -6509,6 +7818,29 @@ class TmrSettingTab extends PluginSettingTab {
 
 	getSettingDefinitions(): SettingDefinitionItem[] {
 		return [
+			{
+				type: "group",
+				heading: "Reading",
+				items: [
+					this.appearancePage(),
+					{
+						name: "Enable AI features",
+						desc: "Master switch for the AI Gloss modes (Explain/Examine/Exclaim/Enquiry) and the Conversations pane. When off, the reader runs Lite: the GlossBar shows only Emphasise and the Highlights pane drops its tab bar. Auto-enables when you add your first provider.",
+						control: { type: "toggle", key: "aiFeaturesEnabled" },
+					},
+					this.aiPage(),
+					glossbarPage(this.plugin, this.app, () => this.update()),
+					{
+						name: "Quick highlight",
+						desc: "Selecting text opens the Emphasise note straight away instead of showing the one-tile GlossBar. "
+							+ (Platform.isMobile
+								? "Send an empty note to just highlight; the keyboard waits until you tap the note. Computers have their own switch."
+								: "Press Enter on an empty note to just highlight. Phones and tablets share their own switch."),
+						visible: () => !this.plugin.settings.aiFeaturesEnabled,
+						control: { type: "toggle", key: "quickHighlight" },
+					},
+				],
+			},
 			{
 				type: "group",
 				heading: "Library",
@@ -6519,9 +7851,14 @@ class TmrSettingTab extends PluginSettingTab {
 						render: (setting) => this.renderLibraryFolderSetting(setting),
 					},
 					{
+						name: "Book cards",
+						desc: "What each book on the shelf shows. A book without cover art gets one set from its title.",
+						control: { type: "dropdown", key: "libraryCards", options: LIBRARY_CARD_STYLES },
+					},
+					{
 						type: "page",
-						name: "Apple Books import",
-						desc: "Import exploded epub folders from Apple Books as proper .epub files.",
+						name: "Import books",
+						desc: "Copy books and PDFs into your library, one at a time or a folder at once.",
 						visible: Platform.isDesktopApp,
 						page: () => customSettingPage((el) => this.renderImportSection(el)),
 					},
@@ -6537,6 +7874,11 @@ class TmrSettingTab extends PluginSettingTab {
 						render: (setting) => this.renderAnnotationsFolderSetting(setting),
 					},
 					{
+						name: "Note name",
+						desc: "What new annotation notes are called.",
+						render: (setting) => this.renderNoteNameSetting(setting),
+					},
+					{
 						name: "Annotations start",
 						desc: "Whether new annotations are written folded or open in the note. To change the ones already there, use Expand or Collapse all annotations from the note's header or the command palette.",
 						control: {
@@ -6548,31 +7890,11 @@ class TmrSettingTab extends PluginSettingTab {
 					{
 						name: "Organise by chapter",
 						desc: "Move the annotations in older notes under chapter headings, in book order. Notes that are already organised are left as they are, and so is any text you've added.",
-						render: (setting) => setting.addButton((b) => b
-							.setButtonText("Organise notes")
-							.onClick(() => void this.organiseAllNotes())),
-					},
-				],
-			},
-			{
-				type: "group",
-				heading: "Reading",
-				items: [
-					this.appearancePage(),
-					{
-						name: "Enable AI features",
-						desc: "Master switch for the AI Gloss modes (Explain/Examine/Exclaim/Enquiry) and the Conversations pane. When off, the reader runs Lite: the GlossBar shows only Emphasise and the Highlights pane drops its tab bar. Auto-enables when you add your first provider.",
-						control: { type: "toggle", key: "aiFeaturesEnabled" },
-					},
-					this.aiPage(),
-					{
-						name: "Quick highlight",
-						desc: "Selecting text opens the Emphasise note straight away instead of showing the one-tile GlossBar. Press Enter on an empty note to just highlight. "
-							+ (Platform.isMobile
-								? "Set per device — off here by default, since a stray selection would raise the keyboard."
-								: "Set per device — on here by default, off on phones and tablets."),
-						visible: () => !this.plugin.settings.aiFeaturesEnabled,
-						control: { type: "toggle", key: "quickHighlight" },
+						render: (setting) => {
+							setting.addButton((b) => b
+								.setButtonText("Organise notes")
+								.onClick(() => void this.organiseAllNotes()));
+						},
 					},
 				],
 			},
@@ -6594,9 +7916,15 @@ class TmrSettingTab extends PluginSettingTab {
 		switch (key) {
 			case "followAppTextSize": return settings.readerFontSize === null;
 			case "readerFont": return settings.readerFont;
+			case "pageFlow": return verticalPagesOn(this.app) || stackedSpreadsOn(this.app) ? "vertical" : "paged";
 			case "readerAdjacentPages": return settings.readerAdjacentPages;
+			case "phoneReadingLine": return settings.phoneReadingLine;
+			case "chapterLeft": return settings.chapterLeft;
+			case "capitalsMode": return settings.capitalsMode;
+			case "chapterInitials": return settings.chapterInitials;
 			case "annotationsExpanded": return settings.annotationsExpanded ? "expanded" : "collapsed";
-			case "quickHighlight": return settings.quickHighlight[Platform.isMobile ? "mobile" : "desktop"];
+			case "libraryCards": return settings.libraryCards;
+			case "quickHighlight": return settings.quickHighlight[Platform.isMobile ? "touch" : "desktop"];
 			case "primaryProviderId": return settings.aiDefaults.primaryProviderId ?? "";
 			case "aiFeaturesEnabled":
 			case "streaming":
@@ -6620,14 +7948,34 @@ class TmrSettingTab extends PluginSettingTab {
 					? value as ReaderFont
 					: "default";
 				break;
+			case "pageFlow":
+				this.app.saveLocalStorage(PAGE_FLOW_KEY, value === "paged" ? "paged" : "vertical");
+				break;
 			case "readerAdjacentPages":
 				settings.readerAdjacentPages = value === "visible" || value === "hidden" ? value : "muted";
+				break;
+			case "phoneReadingLine":
+				settings.phoneReadingLine = value === "left" ? "left" : "page";
+				break;
+			case "chapterLeft":
+				settings.chapterLeft = value === "time" ? "time" : "turns";
+				break;
+			case "capitalsMode":
+				settings.capitalsMode = isCapitalMode(value) ? value : DEFAULT_SETTINGS.capitalsMode;
+				break;
+			case "chapterInitials":
+				settings.chapterInitials = isCapitalChoice(value) ? value : DEFAULT_SETTINGS.chapterInitials;
 				break;
 			case "annotationsExpanded":
 				settings.annotationsExpanded = value === "expanded";
 				break;
+			case "libraryCards":
+				settings.libraryCards = typeof value === "string" && value in LIBRARY_CARD_STYLES
+					? value as LibraryCardStyle
+					: "both";
+				break;
 			case "quickHighlight":
-				settings.quickHighlight[Platform.isMobile ? "mobile" : "desktop"] = value === true;
+				settings.quickHighlight[Platform.isMobile ? "touch" : "desktop"] = value === true;
 				break;
 			case "primaryProviderId":
 				settings.aiDefaults.primaryProviderId = typeof value === "string" && value ? value : null;
@@ -6644,7 +7992,7 @@ class TmrSettingTab extends PluginSettingTab {
 		// every open reader, Library and PDF view.
 		await this.plugin.saveSettings();
 		this.styleSample();
-		if (key === "followAppTextSize") this.update();
+		if (key === "followAppTextSize" || key === "chapterInitials" || key === "capitalsMode") this.update();
 	}
 
 	private renderFooterButtons(setting: Setting): void {
@@ -6672,7 +8020,7 @@ class TmrSettingTab extends PluginSettingTab {
 		return {
 			type: "page",
 			name: "AI",
-			desc: "Providers, the default model, and the instructions each Gloss mode sends.",
+			desc: "Providers and the default model.",
 			displayValue: () => this.plugin.settings.aiDefaults.primaryProviderId
 				?? this.plugin.settings.aiProviders[0]?.id
 				?? "No provider",
@@ -6681,7 +8029,7 @@ class TmrSettingTab extends PluginSettingTab {
 				{
 					type: "list",
 					heading: "Providers",
-					emptyState: "No providers yet. Local options use an OpenAI-compatible endpoint with the default port prefilled (LM Studio :1234, Ollama :11434). Anthropic, OpenAI and OpenRouter need an API key — OpenRouter carries free model variants, which is the cheapest way to run AI on a phone.",
+					emptyState: "No providers yet. Local options use an OpenAI-compatible endpoint with the default port prefilled (LM Studio :1234, Ollama :11434). Anthropic, OpenAI, Gemini and OpenRouter need an API key — OpenRouter carries free model variants, which is the cheapest way to run AI on a phone.",
 					addItem: { name: "Add provider", action: (el) => this.openAddProviderMenu(el) },
 					onDelete: (idx) => void this.removeProvider(idx),
 					items: this.providerPages(),
@@ -6720,17 +8068,6 @@ class TmrSettingTab extends PluginSettingTab {
 						},
 					],
 				},
-				{
-					type: "page",
-					name: "System prompts",
-					desc: "Instructions sent to the model for each AI Gloss mode. Use {book} as a "
-						+ "placeholder for the book title; the selected passage is appended automatically.",
-					items: SYSTEM_PROMPT_MODES.map(({ id, label, desc }) => ({
-						name: label,
-						desc,
-						render: (setting: Setting) => this.renderSystemPrompt(setting, id),
-					})),
-				},
 			],
 		};
 	}
@@ -6750,7 +8087,7 @@ class TmrSettingTab extends PluginSettingTab {
 				type: "page",
 				name,
 				desc: `${provider.kind}${runtime}`,
-				page: () => customSettingPage((el) => this.renderProviderEditor(el, provider)),
+				page: () => customSettingPage((el, page) => this.renderProviderEditor(el, provider, page)),
 			};
 		});
 	}
@@ -6766,13 +8103,18 @@ class TmrSettingTab extends PluginSettingTab {
 		option("OpenAI-compatible (local)", () => this.addProvider("openai-compatible", "generic"));
 		option("Anthropic", () => this.addProvider("anthropic"));
 		option("OpenAI", () => this.addProvider("openai"));
+		option("Google Gemini", () => this.addProvider("gemini"));
 		option("OpenRouter", () => this.addProvider("openai-compatible", "generic", "openrouter"));
 		const rect = anchor.getBoundingClientRect();
 		menu.showAtPosition({ x: rect.left, y: rect.bottom });
 	}
 
-	private async removeProvider(idx: number): Promise<void> {
+	private async removeProvider(idx: number): Promise<boolean> {
 		const settings = this.plugin.settings;
+		const provider = settings.aiProviders[idx];
+		if (!provider) return false;
+		const label = provider.id || `this ${provider.kind} provider`;
+		if (!await confirmAction(this.app, "Remove provider?", `Remove ${label} from Third Mind Reader?`, "Remove")) return false;
 		const [removed] = settings.aiProviders.splice(idx, 1);
 		if (removed && settings.aiDefaults.primaryProviderId === removed.id) {
 			// Hand the slot to whoever resolution would have fallen back to anyway,
@@ -6781,9 +8123,10 @@ class TmrSettingTab extends PluginSettingTab {
 		}
 		await this.plugin.saveSettings();
 		this.update();
+		return true;
 	}
 
-	private renderProviderEditor(parent: HTMLElement, provider: AiProvider): void {
+	private renderProviderEditor(parent: HTMLElement, provider: AiProvider, page: SettingPage): void {
 		const group = new SettingGroup(parent);
 		const row = (): Setting => {
 			let setting!: Setting;
@@ -6855,19 +8198,30 @@ class TmrSettingTab extends PluginSettingTab {
 		const isRemote = provider.kind !== "openai-compatible"
 			|| !isLocalEndpoint(provider.endpoint);
 		if (isRemote) {
-			row().setDesc(createFragment((note) => {
+			const notice = row().setDesc(createFragment((note) => {
 				note.appendText("Remote inference sends the selected passage and your annotation off this device.");
 				if ((provider.defaultModel ?? "").endsWith(":free")) {
 					note.createEl("br");
 					note.appendText("Free models may retain prompts and use them for training — check your provider's data policy.");
 				}
 			}));
+			if (provider.kind === "gemini") {
+				// Click as well as hover: touch devices never raise the tooltip.
+				const caveats = "Gemini may decline to answer when a reply would closely quote copyrighted text, "
+					+ "which can happen with book passages.\n\n"
+					+ "On Google's free tier, prompts may be used to improve Google's products. "
+					+ "The tier belongs to your key's Google Cloud project, so check its terms.";
+				notice.addExtraButton(b => b
+					.setIcon("info")
+					.setTooltip(caveats)
+					.onClick(() => new Notice(caveats, 12000)));
+			}
 		}
 
 		let modelText: TextComponent | null = null;
 		row()
 			.setName("Default model")
-			.setDesc("Model ID sent in chat requests when this provider is selected. Examples: claude-haiku-4-5-20251001 / gpt-4o-mini / llama-3-8b-instruct.")
+			.setDesc("Model ID sent in chat requests when this provider is selected. Examples: claude-haiku-4-5-20251001 / gpt-4o-mini / gemini-3.8-flash / llama-3-8b-instruct.")
 			.addText(t => {
 				modelText = t;
 				t.setValue(provider.defaultModel ?? "").onChange(async v => {
@@ -6884,6 +8238,20 @@ class TmrSettingTab extends PluginSettingTab {
 					void this.plugin.saveSettings();
 				})));
 
+		if (supportsReasoningEffort(provider)) {
+			row()
+				.setName("Reasoning effort")
+				.setDesc("How long reasoning models think before answering. Higher is slower and costs more. Models that don't reason ignore it.")
+				.addDropdown(d => {
+					d.addOption("", "Model default");
+					for (const effort of REASONING_EFFORTS) d.addOption(effort, effort[0].toUpperCase() + effort.slice(1));
+					d.setValue(provider.reasoningEffort ?? "").onChange(async v => {
+						provider.reasoningEffort = (v || undefined) as ReasoningEffort | undefined;
+						await this.plugin.saveSettings();
+					});
+				});
+		}
+
 		row()
 			.setName("Test connection")
 			.setDesc("Ask the server which models it offers.")
@@ -6899,6 +8267,18 @@ class TmrSettingTab extends PluginSettingTab {
 						new Notice(`✗ ${provider.id}: ${result.error ?? "unreachable"}`);
 					}
 				}));
+
+		row()
+			.setName("Remove provider")
+			.setDesc("The API key it used stays in Obsidian's Keychain, where other plugins may share it.")
+			.addButton(b => b
+				.setButtonText("Remove")
+				.setDestructive()
+				.onClick(async () => {
+					const idx = this.plugin.settings.aiProviders.indexOf(provider);
+					if (!await this.removeProvider(idx)) return;
+					page.titlebarEl.querySelector<HTMLElement>(".setting-page-back-button")?.click();
+				}));
 	}
 
 	private async addProvider(
@@ -6909,6 +8289,7 @@ class TmrSettingTab extends PluginSettingTab {
 		const idBase = preset === "openrouter" ? "OpenRouter"
 			: kind === "anthropic" ? "Anthropic"
 			: kind === "openai" ? "OpenAI"
+			: kind === "gemini" ? "Gemini"
 			: runtime === "lm-studio" ? "LM Studio"
 			: runtime === "ollama" ? "Ollama"
 			: "Local";
@@ -6970,59 +8351,42 @@ class TmrSettingTab extends PluginSettingTab {
 		this.update();
 	}
 
-	private renderSystemPrompt(setting: Setting, id: AiPromptMode): void {
-		let textArea!: TextAreaComponent;
-		setting
-			.addTextArea(t => {
-				textArea = t;
-				t.setValue(this.plugin.settings.systemPrompts[id] ?? DEFAULT_SYSTEM_PROMPTS[id]);
-				t.inputEl.rows = 5;
-				t.inputEl.addClass("tmr-settings-prompt-input");
-				t.onChange(async v => {
-					if (v === DEFAULT_SYSTEM_PROMPTS[id]) delete this.plugin.settings.systemPrompts[id];
-					else this.plugin.settings.systemPrompts[id] = v;
-					await this.plugin.saveSettings();
-				});
-			})
-			.addExtraButton(b => b
-				.setIcon("rotate-ccw")
-				.setTooltip("Reset to default")
-				.onClick(async () => {
-					delete this.plugin.settings.systemPrompts[id];
-					textArea.setValue(DEFAULT_SYSTEM_PROMPTS[id]);
-					await this.plugin.saveSettings();
-				}));
-		setting.settingEl.addClass("tmr-settings-prompt-row");
-	}
-
-	// ── Apple Books import ──────────────────────────────────────────────────
+	// ── Book import ──────────────────────────────────────────────────
 
 	private importEntries: ImportEntry[] = [];
 
 	private renderImportSection(container: HTMLElement): void {
 		const group = new SettingGroup(container);
 		const resultsEl = container.createDiv({ cls: "tmr-settings-import-results" });
+		const pick = async (doc: Document, folder: boolean): Promise<void> => {
+			const picked = await this.pickBooks(doc, folder);
+			if (!picked.length) return;
+			const found = await findBooks(picked, (file) => this.vaultPathOf(file));
+			for (const name of found.notEpubs) new Notice(`Skipped "${name}" — not an epub folder.`);
+			if (found.inLibrary) new Notice(`${found.inLibrary} of those ${found.inLibrary === 1 ? "is" : "are"} already in your library.`);
+			this.importEntries = found.entries;
+			this.renderImportResults(resultsEl, found.inLibrary > 0);
+		};
 		group.addSetting((s) => {
-			s.setName("Book folder")
-				.setDesc("Choose a book folder, or a folder holding several — each must contain a mimetype file.")
+			s.setName("Choose books")
+				.setDesc(`Takes ${IMPORT_EXTENSIONS.map((ext) => `.${ext}`).join(", ")} files and the unzipped epub folders Apple Books makes. A folder keeps its subfolders, and the top-level ones become collections. Your originals stay where they are.`)
+				.addButton(b => b
+					.setButtonText("Select files…")
+					.onClick(() => void pick(b.buttonEl.doc, false)))
 				.addButton(b => b
 					.setButtonText("Select folder…")
 					.setCta()
-					.onClick(async () => {
-						const picked = await this.pickEpubFolders(b.buttonEl.doc);
-						if (!picked.length) return;
-						this.importEntries = await this.validateEpubFolders(picked);
-						if (this.importEntries.length) this.renderImportResults(resultsEl);
-					}));
+					.onClick(() => void pick(b.buttonEl.doc, true)));
 		});
 	}
 
-	private renderImportResults(container: HTMLElement): void {
+	private renderImportResults(container: HTMLElement, alreadyThere: boolean): void {
 		container.empty();
 		if (this.importEntries.length === 0) {
+			if (alreadyThere) return;
 			container.createEl("p", {
 				cls: "setting-item-description",
-				text: "No epub folders found — check the source path.",
+				text: "No books found there.",
 			});
 			return;
 		}
@@ -7044,6 +8408,7 @@ class TmrSettingTab extends PluginSettingTab {
 			nameInput.className = "tmr-settings-import-entry-rename";
 			nameInput.value = entry.finalName;
 			nameInput.addEventListener("input", () => { entry.finalName = nameInput.value; });
+			if (entry.folder) row.createSpan({ cls: "tmr-settings-import-entry-name", text: entry.folder, attr: { title: entry.folder } });
 		}
 
 		const footer = container.createDiv({ cls: "tmr-settings-import-footer" });
@@ -7054,7 +8419,7 @@ class TmrSettingTab extends PluginSettingTab {
 			if (!toImport.length) { new Notice("No books selected."); return; }
 			btn.disabled = true;
 			btn.textContent = "Importing…";
-			const imported = await this.importBooks(toImport, statusEl);
+			const imported = await this.runImport(toImport, statusEl);
 			btn.textContent = "Import selected";
 			btn.disabled = imported.length > 0;
 			this.offerTrashOriginals(imported, statusEl);
@@ -7062,92 +8427,24 @@ class TmrSettingTab extends PluginSettingTab {
 		btn.addEventListener("click", () => void onImportClick());
 	}
 
-	/** Group a picked directory into books: any folder holding a `mimetype` file
-	 *  is one, so a single book folder and a shelf of them both work. */
-	private async validateEpubFolders(picked: File[]): Promise<ImportEntry[]> {
-		const roots: string[] = [];
-		for (const file of picked) {
-			const rel = file.webkitRelativePath || file.name;
-			if (rel === "mimetype" || rel.endsWith("/mimetype")) {
-				roots.push(rel.slice(0, Math.max(0, rel.length - "mimetype".length - 1)));
-			}
-		}
-		if (!roots.length) {
-			new Notice("No epub folders found — each book needs a mimetype file.");
-			return [];
-		}
-		// Deepest first, so a book nested inside another folder claims its own files.
-		roots.sort((a, b) => b.length - a.length);
-
-		const grouped = new Map<string, Map<string, File>>();
-		for (const file of picked) {
-			const rel = file.webkitRelativePath || file.name;
-			const root = roots.find(r => rel === r || rel.startsWith(`${r}/`));
-			if (root === undefined) continue;
-			const files = grouped.get(root) ?? new Map<string, File>();
-			files.set(rel, file);
-			grouped.set(root, files);
-		}
-
-		const results: ImportEntry[] = [];
-		for (const [root, files] of grouped) {
-			const name = root.split("/").pop() || root;
-			const mimetype = files.get(root ? `${root}/mimetype` : "mimetype");
-			const declared = (await mimetype?.text())?.trim();
-			if (declared !== "application/epub+zip") {
-				new Notice(`Skipped "${name}" — not an epub folder.`);
-				continue;
-			}
-			results.push({
-				root,
-				name,
-				finalName: name.replace(/\.(epub|book)$/i, "").trim() || name,
-				checked: true,
-				files,
+	private async runImport(entries: ImportEntry[], statusEl: HTMLElement): Promise<ImportEntry[]> {
+		statusEl.empty();
+		const { imported, alreadyThere, failed } = await importBooks(this.plugin.app.vault, entries);
+		for (const { name, message } of failed) {
+			statusEl.createDiv({
+				cls: "tmr-settings-import-status-line tmr-settings-import-err",
+				text: `\u2717 ${name}: ${message}`,
 			});
 		}
-		return results.sort((a, b) => a.name.localeCompare(b.name));
-	}
-
-	private async importBooks(entries: ImportEntry[], statusEl: HTMLElement): Promise<ImportEntry[]> {
-		const vault = this.plugin.app.vault;
-		const outputDir = normalizePath(`${libraryRootPath()}/Imported`);
-		if (!vault.getFolderByPath(outputDir)) {
-			try {
-				await vault.createFolder(outputDir);
-			} catch (e) {
-				new Notice(`Could not create output folder: ${(e as Error).message}`);
-				return [];
-			}
+		if (alreadyThere) {
+			statusEl.createDiv({ cls: "tmr-settings-import-status-line", text: `${alreadyThere} already in your library, skipped.` });
 		}
-
-		statusEl.empty();
-		const imported: ImportEntry[] = [];
-		for (const entry of entries) {
-			const safe = sanitizeFileName(entry.finalName || entry.name);
-			let outputPath = normalizePath(`${outputDir}/${safe}.epub`);
-			let n = 2;
-			while (vault.getAbstractFileByPath(outputPath)) {
-				outputPath = normalizePath(`${outputDir}/${safe} ${n++}.epub`);
-			}
-			try {
-				const fsx = await readPickedFolder(entry.files);
-				await vault.createBinary(outputPath, await packEpubFolder(entry.root, fsx));
-				imported.push(entry);
-			} catch (e) {
-				statusEl.createDiv({
-					cls: "tmr-settings-import-status-line tmr-settings-import-err",
-					text: `\u2717 ${safe}: ${(e as Error).message?.slice(0, 120) ?? "unknown error"}`,
-				});
-			}
-		}
-
 		const count = imported.length;
 		if (count > 0) {
 			const ok = statusEl.createDiv({ cls: "tmr-settings-import-status-line tmr-settings-import-ok" });
 			setIcon(ok.createSpan({ cls: "tmr-settings-import-status-icon" }), "book-check");
 			ok.createSpan({ text: `${count} book${count === 1 ? "" : "s"} imported` });
-			new Notice(`Import complete \u2014 check ${outputDir}/ in your vault.`);
+			new Notice(`Import complete \u2014 check ${libraryRootPath()}/ in your vault.`);
 		}
 		return imported;
 	}
@@ -7181,11 +8478,20 @@ class TmrSettingTab extends PluginSettingTab {
 	/** Null unless the picked book is a folder inside this vault that still looks
 	 *  like an unzipped epub \u2014 originals picked from outside must never be offered. */
 	private vaultFolderOf(entry: ImportEntry): TFolder | null {
-		const adapter = this.app.vault.adapter;
 		const first = Array.from(entry.files)[0];
-		if (!(adapter instanceof FileSystemAdapter) || !first) return null;
+		if (!entry.exploded || !first) return null;
 		const [rel, file] = first;
+		const path = this.vaultPathOf(file);
+		const suffix = `/${normalizePath(rel.slice(entry.root.length))}`;
+		if (!path?.endsWith(suffix)) return null;
+		const folder = this.app.vault.getFolderByPath(path.slice(0, path.length - suffix.length));
+		return folder && isExplodedEpub(folder) ? folder : null;
+	}
 
+	/** A picked file's path within this vault, or null when it came from outside. */
+	private vaultPathOf(file: File): string | null {
+		const adapter = this.app.vault.adapter;
+		if (!(adapter instanceof FileSystemAdapter)) return null;
 		let abs: string;
 		try {
 			// eslint-disable-next-line @typescript-eslint/no-require-imports, no-undef -- Electron's webUtils is only reachable via require() in Obsidian's renderer.
@@ -7194,26 +8500,20 @@ class TmrSettingTab extends PluginSettingTab {
 		} catch {
 			return null;
 		}
-
-		const suffix = entry.root ? rel.slice(entry.root.length) : `/${rel}`;
 		const base = `${adapter.getBasePath().replace(/\\/g, "/")}/`;
-		if (!abs.endsWith(suffix)) return null;
-		const rootAbs = abs.slice(0, abs.length - suffix.length);
-		if (!rootAbs.startsWith(base) || rootAbs.length === base.length) return null;
-
-		const folder = this.app.vault.getFolderByPath(normalizePath(rootAbs.slice(base.length)));
-		return folder && isExplodedEpub(folder) ? folder : null;
+		return abs.startsWith(base) ? normalizePath(abs.slice(base.length)) : null;
 	}
 
-	/** A directory `<input>` rather than Electron's dialog: the browser hands back
+	/** A file `<input>` rather than Electron's dialog: the browser hands back
 	 *  the files themselves, so importing needs no filesystem access at all.
 	 *  The input must belong to the clicked window's document: settings can open
 	 *  in its own window, and a file picker only opens on a click in its own window. */
-	private pickEpubFolders(doc: Document): Promise<File[]> {
+	private pickBooks(doc: Document, folder: boolean): Promise<File[]> {
 		return new Promise(resolve => {
 			// Obsidian installs createEl on every window's globals but types it only on the main one.
 			const input = (doc.win as typeof window).createEl("input", { type: "file" });
-			input.webkitdirectory = true;
+			if (folder) input.webkitdirectory = true;
+			else input.accept = IMPORT_EXTENSIONS.map((ext) => `.${ext}`).join(",");
 			input.multiple = true;
 			const settle = (files: File[]): void => {
 				input.remove();
@@ -7224,33 +8524,4 @@ class TmrSettingTab extends PluginSettingTab {
 			input.click();
 		});
 	}
-}
-
-/** Reads a picked book into memory and serves it through the packer's adapter.
- *  `File` reads are async while the adapter is synchronous, so every byte is
- *  pulled up front; a book is a handful of megabytes. */
-async function readPickedFolder(picked: Map<string, File>): Promise<EpubPackFs> {
-	const bytes = new Map<string, Uint8Array>();
-	for (const [path, file] of picked) {
-		bytes.set(path, new Uint8Array(await file.arrayBuffer()));
-	}
-	return {
-		join: (...parts) => parts.filter(Boolean).join("/"),
-		list: (dir) => {
-			const prefix = dir ? `${dir}/` : "";
-			const children = new Map<string, boolean>();
-			for (const path of bytes.keys()) {
-				if (!path.startsWith(prefix)) continue;
-				const rest = path.slice(prefix.length);
-				const slash = rest.indexOf("/");
-				if (rest) children.set(slash === -1 ? rest : rest.slice(0, slash), slash !== -1);
-			}
-			return Array.from(children, ([name, isDirectory]) => ({ name, isDirectory }));
-		},
-		readFile: (path) => {
-			const data = bytes.get(path);
-			if (!data) throw new Error(`Missing file: ${path}`);
-			return data;
-		},
-	};
 }
